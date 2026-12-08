@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/bigknoxy/janus/compare/v0.13.0...v0.13.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** bump certifi to 2026.10.18 ([#93](https://github.com/bigknoxy/janus/issues/93)) ([cc4f0c6](https://github.com/bigknoxy/janus/commit/cc4f0c623ae93bacb9482d8bd2e2896a59927bc7))
+
 ## [0.13.0](https://github.com/bigknoxy/janus/compare/v0.12.0...v0.13.0) (2026-10-22)
 
 
