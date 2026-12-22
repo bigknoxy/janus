@@ -1,17 +1,52 @@
 # JANUS
 
+<p align="center">
+  <img src="docs/janus-hero.svg" width="760" alt="Janus — a glowing two-faced gate: past decides in cyan on the left, future generates in ember-gold on the right">
+</p>
+
+<details>
+<summary><b>Unicode / ASCII art source</b></summary>
+
+```text
+                                             ▒▒
+                                           ·████·
+                                    ··░░░▒▒▓████▓▒▒░░░··
+                             · ·░▒▒░░░░      ██·     ·░░░▒▒░░ ·
+                           ░▒▓▒▓▒▒░░░▒▒░░··  ░▓   ·░░▒▒░░░░▒▓▒▓▒░
+                        ▒▒▓▒▒▒▒░···     ·░▒▓▒▓█░▓▒░·     ··░░░▒▒▒▒▒▒·
+                     ▒▒▒▒▓▒░·              ·▒██▒·             ··░▒▒▒▒▒▒
+                   ▒▓░·▒▒·                  ·██·                  ·▒░·░▓▒
+                 ▒▓░ ▒▒░                     ▓▓                     ·▒▒ ·▓▒
+               ·▓▒  ▓▒                       ▓▓         ·             ░▓  ░█░
+              ▒█   ▓▒                        ▓▓                        ░▓   ▓▓
+             ▓▓   ▓▒                         ▓▓                         ░▓·  ▒▓
+            ▓▓   ░▓·····  ···                ▓▓                ··    ··· ▓▒   ▒▓
+           ▒█    ▓▒                          ▓▓                          ░▓    ▓▓
+          ·█     ▓▒     ▒▓▓▒·                ▓▓                 ░▓▓▒     ▒▓     █░
+          █▒     ░█▒    ▒▓▒▒                 ▓▓                 ░▒▒▒    ░█░     ░█
+         ·█    ·▒▒·     ·····                ▓▓                 ····     ·▒▒·    █░
+         ░▓  ·▒▒░    ··       ·              ▓▓              ·       ··    ·▒▒·  ▓▒
+        ░█▓░▒▓·     ░                        ▓▓                        ░     ·▒▒░▓█░·
+        ▒███▒·     ·                         ▓▓                         ·     ·▒███▓·
+         ▓█░                                 ▓▓                                 ·▓█
+         ░█▓▒▒▒░                             ▓▓                             ·▒░▒▒▓▒
+         ░▓ ·▓█░                             ▓▓                             ░█▓· ░▒
+         ░▒   ░▓▓▒                           ▓▓                           ░▓▓░   ░▒
+         ░▒   ░█▓·                           ▓▓                           ·▒█░   ░▒
+         ░▒     ▒▓·                          ▓▓                           ▒▓·    ░▒
+         ░▒    ·█░                           ▓▓                           ░█░    ░▒
+         ░▒     ░▒░                          ▓▓                          ░▒░     ░▒
+         ░▒       ▒▒▒░                       ▓▓                       ·▒▒▒       ░▒
+         ░▒          ░▓▒▒░·                  ▓▓                   ░░▒▒░          ░▒
+         ░▒              ▒█░                 ▓▓                 ░▓▒              ░▒
+         ░▒               ▓▓                 ▓▓                 ▒▓               ░▒
+         ░▒               ░▓·                ▓▓                 ▓▒               ░▒
+       ▒▒▓█▒▒             ▒▓                 ▒▓                 ▓▓             ▒▒▓█▒▒
+       ▒▒██▒▒            ·▓▒                ·▓█·                ▒▓░            ▒▒██▒▒
+          ·              ░▓▒░               ·▓▓·               ░▒▓░               ·
 ```
-                                 _______
-                            .---'|███████|'---.
-                           /     |███████|     \
-                          |      ¯¯¯|▒|¯¯¯      |
-                          |   (🚪    |▒|    ✋)  |
-                          |   past   |▒| future |
-                          |   decides|▒|generates|
-                           \         |▒|        /
-                            '.______|▒|______.'
-                              the gate stands
-```
+
+</details>
 
 [![CI](https://github.com/bigknoxy/janus/actions/workflows/ci.yml/badge.svg)](https://github.com/bigknoxy/janus/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/bigknoxy/janus)](https://github.com/bigknoxy/janus/releases)
