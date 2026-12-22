@@ -13,14 +13,24 @@
 # The ledger-PR and eval-death watches stay armed permanently; the sweep
 # transition fires once.
 set -u
-STATE=/root/janus/logs/monitor-state.json
-touch "$STATE" 2>/dev/null || STATE=/tmp/monitor-state.json
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="${JANUS_REPO_ROOT:-$HERE}"
+REMOTE_HOST="${JANUS_REMOTE_HOST:-llm-jk}"
+REMOTE_ROOT="${JANUS_REMOTE_ROOT:-/home/josh/janus}"
+LOGS_DIR="${JANUS_LOGS_DIR:-$REPO_ROOT/logs}"
+mkdir -p "$LOGS_DIR" 2>/dev/null || true
+STATE="${JANUS_MONITOR_STATE:-$LOGS_DIR/monitor-state.json}"
+touch "$STATE" 2>/dev/null || STATE="${TMPDIR:-/tmp}/janus-monitor-state.json"
+touch "$STATE" 2>/dev/null || true
+TG="${JANUS_TG_PROFILE:-${PI_TELEGRAM_PROFILE:-${HOME:-/root}/.pi/agent/telegram.json}}"
 
 tg() {
-  TG=/root/.pi/agent/telegram.json
-  token=$(python3 -c "import json;print(json.load(open('$TG'))['profiles']['default']['botToken'])" 2>/dev/null) || return 0
-  chat=$(python3 -c "import json;print(json.load(open('$TG'))['profiles']['default']['allowedUserId'])" 2>/dev/null)
-  [ -n "$token" ] && [ -n "$chat" ] && curl -sS -m 20 -X POST "https://api.telegram.org/bot${token}/sendMessage" \
+  [ -f "$TG" ] || return 0
+  token=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["profiles"]["default"]["botToken"])' "$TG" 2>/dev/null) || return 0
+  chat=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["profiles"]["default"]["allowedUserId"])' "$TG" 2>/dev/null)
+  [ -n "$token" ] && [ -n "$chat" ] || return 1
+  curl -fsS -m 20 -X POST "https://api.telegram.org/bot${token}/sendMessage" \
     --data-urlencode "chat_id=$chat" --data-urlencode "text=$1" >/dev/null 2>&1
 }
 
@@ -37,27 +47,45 @@ PYEOF
 }
 
 # --- 1+2: miner lifecycle ---
-miner_now=$(pgrep -f "dev/mine_external" | head -1 | wc -l)
-fixtures=$(ls /root/janus/eval_corpus/external 2>/dev/null | wc -l)
+miner_now=$(pgrep -f "dev/mine_external" | head -1 | wc -l | tr -d '[:space:]')
+fixtures=$(ls "$REPO_ROOT/eval_corpus/external" 2>/dev/null | wc -l | tr -d '[:space:]')
 miner_was=$(stget miner_alive)
+miner_alert_ok=1
 if [ "$miner_was" = "1" ] && [ "$miner_now" = "0" ]; then
   if [ "$fixtures" = "0" ]; then
-    tg "⚠️ janus: JB-1 miner exited with 0 external fixtures — a finding, not silence. Check /tmp/jb1-*.log"
+    tg "⚠️ janus: JB-1 miner exited with 0 external fixtures — a finding, not silence. Check /tmp/jb1-*.log" || miner_alert_ok=0
   else
     tg "⛏️ janus: JB-1 sweep closed — $fixtures external fixture(s) in eval_corpus/external.
-Next: curation (dedupe by test function to the ISC bar) → laptop eval → the claim verdict."
+Next: curation (dedupe by test function to the ISC bar) → laptop eval → the claim verdict." || miner_alert_ok=0
   fi
 fi
-stset miner_alive "$miner_now"
+[ "$miner_alert_ok" = "1" ] && stset miner_alive "$miner_now"
 
 # --- 3: eval death mid-run ---
-eval_alive=$(ssh -o ConnectTimeout=15 llm-jk "pgrep -f 'dev/eval.py' | wc -l" 2>/dev/null | tail -1)
-eval_was=$(stget eval_alive)
-if [ "$eval_was" = "1" ] && [ "$eval_alive" = "0" ]; then
-  done_md=$(ssh -o ConnectTimeout=15 llm-jk "ls /home/josh/janus/logs/fresh-rank2-full.md 2>/dev/null | wc -l" 2>/dev/null | tail -1)
-  [ "$done_md" = "0" ] && tg "⚠️ janus: laptop eval process died mid-run (no completed summary). Check /home/josh/janus/logs/"
+# SSH/transport read failure is UNKNOWN, not process absence: never alert on
+# it and never overwrite the last known state with 0.
+eval_alive=""
+if eval_out=$(ssh -o ConnectTimeout=15 "$REMOTE_HOST" "pgrep -f 'dev/eval.py' | wc -l" 2>/dev/null); then
+  eval_alive=$(printf '%s\n' "$eval_out" | tail -1 | tr -d '[:space:]')
+  case "$eval_alive" in
+    ''|*[!0-9]*) eval_alive="" ;;
+  esac
 fi
-stset eval_alive "$eval_alive"
+eval_was=$(stget eval_alive)
+eval_state_update=1
+if [ "$eval_was" = "1" ] && [ "$eval_alive" = "0" ]; then
+  if done_out=$(ssh -o ConnectTimeout=15 "$REMOTE_HOST" "ls '$REMOTE_ROOT/logs/fresh-rank2-full.md' 2>/dev/null | wc -l" 2>/dev/null); then
+    done_md=$(printf '%s\n' "$done_out" | tail -1 | tr -d '[:space:]')
+    case "$done_md" in
+      ''|*[!0-9]*) eval_state_update=0 ;;
+      0) tg "⚠️ janus: laptop eval process died mid-run (no completed summary). Check $REMOTE_ROOT/logs/" || eval_state_update=0 ;;
+    esac
+  else
+    # Summary read unknown: keep last known state so the 1->0 transition retries.
+    eval_state_update=0
+  fi
+fi
+[ -n "$eval_alive" ] && [ "$eval_state_update" = "1" ] && stset eval_alive "$eval_alive"
 
 # --- 4: ledger-PR staleness ---
 # Compare against the COMMITTED main ledger, never the working tree: branch
@@ -69,15 +97,19 @@ lap=$(mktemp)
 # tree file was the 2026-10-08 false alarm: the working tree holds an
 # eval row the moment a run finishes — same class as the 2026-10-01
 # branch ping-pong; the comment already said this, the code didn't).
-if ssh -o ConnectTimeout=15 llm-jk 'git -C /home/josh/janus show main:eval_ledger.json' > "$lap" 2>/dev/null && [ -s "$lap" ]; then
-  git -C /root/janus show main:eval_ledger.json > "$lap.repo" 2>/dev/null
-  if [ -s "$lap.repo" ] && ! cmp -s "$lap" "$lap.repo"; then
-    if [ "$(stget ledger_stale)" != "1" ]; then
-      tg "⏳ janus: laptop ledger differs from the repo's committed ledger — an eval row may be unsynced."
-      stset ledger_stale 1
+if ssh -o ConnectTimeout=15 "$REMOTE_HOST" "git -C '$REMOTE_ROOT' show main:eval_ledger.json" > "$lap" 2>/dev/null && [ -s "$lap" ]; then
+  # Only compare/clear when the local forge/main read also succeeded; a
+  # failed local read is unknown, not evidence that the ledger is in sync.
+  if git -C "$REPO_ROOT" show main:eval_ledger.json > "$lap.repo" 2>/dev/null && [ -s "$lap.repo" ]; then
+    if ! cmp -s "$lap" "$lap.repo"; then
+      if [ "$(stget ledger_stale)" != "1" ]; then
+        if tg "⏳ janus: laptop ledger differs from the repo's committed ledger — an eval row may be unsynced."; then
+          stset ledger_stale 1
+        fi
+      fi
+    else
+      [ "$(stget ledger_stale)" = "1" ] && stset ledger_stale 0
     fi
-  else
-    [ "$(stget ledger_stale)" = "1" ] && stset ledger_stale 0
   fi
 fi
 rm -f "$lap" "$lap.repo" 2>/dev/null
@@ -87,24 +119,46 @@ rm -f "$lap" "$lap.repo" 2>/dev/null
 # whatever commit it was cloned at while its working tree stays current
 # — the committed ledger then never advances and every diff-based check
 # reads a stale baseline (2026-10-08: laptop main at the #67 era).
-if ! ssh -o ConnectTimeout=15 llm-jk 'git -C /home/josh/janus fetch -q origin && git -C /home/josh/janus merge --ff-only -q origin/main' >/dev/null 2>&1; then
-  if [ "$(stget laptop_git_frozen)" != "1" ]; then
-    tg "🔧 janus: laptop git rescue failed — working tree and committed state may disagree."
-    stset laptop_git_frozen 1
+rescue_out=$(ssh -o ConnectTimeout=15 "$REMOTE_HOST" "printf 'SSH_OK\n'; git -C '$REMOTE_ROOT' fetch -q origin && git -C '$REMOTE_ROOT' merge --ff-only -q origin/main" 2>/dev/null)
+rescue_rc=$?
+if printf '%s\n' "$rescue_out" | grep -qx 'SSH_OK'; then
+  if [ "$rescue_rc" -ne 0 ]; then
+    if [ "$(stget laptop_git_frozen)" != "1" ]; then
+      if tg "🔧 janus: laptop git rescue failed — working tree and committed state may disagree."; then
+        stset laptop_git_frozen 1
+      fi
+    fi
+  else
+    [ "$(stget laptop_git_frozen)" = "1" ] && stset laptop_git_frozen 0
   fi
 else
-  [ "$(stget laptop_git_frozen)" = "1" ] && stset laptop_git_frozen 0
+  : # SSH/transport failure: unknown, do not raise a false rescue alert
 fi
 
 # --- 5: repo parked off main → auto-fix ---
-branch=$(git -C /root/janus branch --show-current 2>/dev/null)
+branch=$(git -C "$REPO_ROOT" branch --show-current 2>/dev/null)
 if [ -n "$branch" ] && [ "$branch" != "main" ] && [ "$branch" != "ledger-update" ]; then
   # untracked files (??) survive the rescue — only modified TRACKED files
   # are work at risk (the 188-fixture false alarm was untracked output)
-  if git -C /root/janus status --porcelain | grep -vE "^\?\?" | grep -q .; then
+  if git -C "$REPO_ROOT" status --porcelain 2>/dev/null | grep -vE "^\?\?" | grep -q .; then
     tg "🔧 janus: dev repo parked on '$branch' WITH uncommitted changes — needs a human look (rescue would risk losing work)."
   else
-    git -C /root/janus fetch -q origin && git -C /root/janus checkout -q main && git -C /root/janus reset --hard -q origin/main
-    tg "🔧 janus: dev repo was parked on '$branch' — auto-returned to main (atomic rescue)."
+    if git -C "$REPO_ROOT" fetch -q origin \
+        && git -C "$REPO_ROOT" checkout -q main \
+        && git -C "$REPO_ROOT" reset --hard -q origin/main; then
+      tg "🔧 janus: dev repo was parked on '$branch' — auto-returned to main (atomic rescue)."
+      [ "$(stget local_rescue_failed)" = "1" ] && stset local_rescue_failed 0
+    else
+      echo "janus_monitor: WARN could not auto-return $REPO_ROOT from '$branch' to main" >&2
+      if [ "$(stget local_rescue_failed)" != "1" ]; then
+        if tg "🔧 janus: could not auto-return dev repo from '$branch' to main — needs a human look."; then
+          stset local_rescue_failed 1
+        fi
+      fi
+    fi
+  fi
+else
+  if [ "$(stget local_rescue_failed)" = "1" ]; then
+    stset local_rescue_failed 0
   fi
 fi
