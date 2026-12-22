@@ -18,8 +18,12 @@ error-tolerant — malformed input yields no extraction / a best-effort
 skeleton.
 """
 
+import re
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from tree_sitter import Language, Node, Parser
 
@@ -41,6 +45,40 @@ class LangSpec:
 _PARSERS: dict[str, Parser] = {}
 _SPECS: dict[str, LangSpec] = {}
 
+_LANGUAGE_BY_SUFFIX = {
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".jsx": "javascript",
+    ".ts": "javascript",
+}
+SOURCE_EXTS = frozenset(_LANGUAGE_BY_SUFFIX)
+
+_DEFINITION_RE = re.compile(
+    r"(?<![\w$])(?:def|class|(?:async\s+)?function\s*\*?)\s+([A-Za-z_$][\w$]*)"
+)
+_BINDING_RE = re.compile(
+    r"(?<![\w$])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+    r"(?:(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+    r"|(?:async\s+)?function\b)"
+)
+
+
+def language_for_path(path: str) -> str | None:
+    """Single owner for path suffix -> registered language name."""
+    return _LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower())
+
+
+def definition_names(text: str) -> list[str]:
+    """Symbol names declared in a signature line (Python or JavaScript)."""
+    names = [m.group(1) for m in _DEFINITION_RE.finditer(text)]
+    names.extend(m.group(1) for m in _BINDING_RE.finditer(text))
+    return names
+# Parsed trees keyed by exact (language, source) content. Content is part of
+# the key, so a cache hit can never be stale; the LRU bound keeps memory flat.
+_TREE_CACHE: OrderedDict[tuple[str, str], Any] = OrderedDict()
+_TREE_CACHE_MAX = 64
+
 
 def register_language(name: str, spec: LangSpec) -> None:
     _SPECS[name] = spec
@@ -60,7 +98,16 @@ def _spec(language: str) -> LangSpec:
 
 
 def _parse(source: str, language: str) -> Node:
-    return _PARSERS[language].parse(source.encode("utf-8", errors="replace")).root_node
+    key = (language, source)
+    tree = _TREE_CACHE.get(key)
+    if tree is not None:
+        _TREE_CACHE.move_to_end(key)
+        return tree.root_node
+    tree = _PARSERS[language].parse(source.encode("utf-8", errors="replace"))
+    _TREE_CACHE[key] = tree
+    if len(_TREE_CACHE) > _TREE_CACHE_MAX:
+        _TREE_CACHE.popitem(last=False)
+    return tree.root_node
 
 
 def _node_text(source: str, node: Node) -> str:
@@ -74,6 +121,20 @@ def _unwrap(spec: LangSpec, node: Node) -> Node:
         if inner is not None:
             return inner
     return node
+
+
+def _declaration_span(node: Node) -> Node:
+    """Return the whole declaration statement for a var declarator symbol."""
+    if node.type != "variable_declarator":
+        return node
+    cur = node
+    while cur.parent is not None and cur.parent.type in {
+        "lexical_declaration",
+        "variable_declaration",
+        "export_statement",
+    }:
+        cur = cur.parent
+    return cur
 
 
 def find_symbol_node(source: str, symbol: str, language: str = "python") -> Node | None:
@@ -90,7 +151,7 @@ def find_symbol_node(source: str, symbol: str, language: str = "python") -> Node
         if candidate.type in spec.symbol_kinds and spec.is_symbol(candidate):
             name = candidate.child_by_field_name("name")
             if name is not None and _node_text(source, name) == symbol:
-                return node
+                return _declaration_span(node)
         queue.extend(node.children)
     return None
 
@@ -105,38 +166,89 @@ def extract_symbol(source: str, symbol: str, language: str = "python") -> str | 
     return _node_text(source, node)
 
 
-def symbol_names(source: str, language: str = "python") -> list[str]:
-    """All function/class names defined in source (deduped, stable order)."""
-    if language not in _PARSERS:
+def symbol_entries(source: str, language: str = "python") -> list[tuple[str, str]]:
+    """One-parse enumeration of (symbol name, exact source slice).
+
+    Slices include wrapper spans (decorators / exports), matching
+    extract_symbol. Names keep the legacy symbol_names order; the slice for a
+    duplicated name is the first breadth-first definition, matching
+    find_symbol_node/extract_symbol.
+    """
+    if language not in _PARSERS or not isinstance(source, str):
         return []
     spec = _SPECS[language]
     root = _parse(source, language)
-    names: list[str] = []
-    stack = [root]
-    while stack:
-        node = stack.pop()
+    raw = source.encode("utf-8", errors="replace")
+
+    def _name_and_node(node: Node) -> tuple[str, Node] | None:
         cand = _unwrap(spec, node)
         if cand.type in spec.symbol_kinds and spec.is_symbol(cand):
             nm = cand.child_by_field_name("name")
             if nm is not None:
-                name = _node_text(source, nm)
-                if name not in names:
-                    names.append(name)
+                name = raw[nm.start_byte : nm.end_byte].decode(
+                    "utf-8", errors="replace"
+                )
+                return name, _declaration_span(node)
+        return None
+
+    first_slice: dict[str, str] = {}
+    queue: deque[Node] = deque([root])
+    while queue:
+        node = queue.popleft()
+        found = _name_and_node(node)
+        if found is not None:
+            name, outer = found
+            if name not in first_slice:
+                first_slice[name] = raw[outer.start_byte : outer.end_byte].decode(
+                    "utf-8", errors="replace"
+                )
+        queue.extend(node.children)
+
+    names: list[str] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        found = _name_and_node(node)
+        if found is not None:
+            name = found[0]
+            if name not in names:
+                names.append(name)
         stack.extend(node.children)
-    return names
+    return [(n, first_slice[n]) for n in names if n in first_slice]
+
+
+def symbol_names(source: str, language: str = "python") -> list[str]:
+    """All function/class names defined in source (deduped, stable order)."""
+    return [name for name, _slice in symbol_entries(source, language)]
+
+
+def mentioned_symbol_names(prompt: str, names: list[str]) -> list[str]:
+    """Filter names to those named verbatim in the prompt (word-boundary)."""
+    import re
+
+    return [
+        name
+        for name in names
+        if re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", prompt)
+    ]
+
+
+def mentioned_symbol_entries(
+    prompt: str, source: str, language: str = "python"
+) -> list[tuple[str, str]]:
+    """(name, slice) pairs for symbols named verbatim in the prompt."""
+    return [
+        (name, text)
+        for name, text in symbol_entries(source, language)
+        if mentioned_symbol_names(prompt, [name])
+    ]
 
 
 def mentioned_symbols(prompt: str, source: str, language: str = "python") -> list[str]:
     """Symbols defined in `source` that are named verbatim in the prompt.
 
     Word-boundary match — 'tax' must not pin 'tax_rate'."""
-    import re
-
-    return [
-        n
-        for n in symbol_names(source, language)
-        if re.search(rf"(?<![\w]){re.escape(n)}(?![\w])", prompt)
-    ]
+    return [name for name, _slice in mentioned_symbol_entries(prompt, source, language)]
 
 
 def skeleton(source: str, language: str = "python") -> str:

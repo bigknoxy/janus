@@ -172,3 +172,117 @@ class TestMockRouting:
     def test_micro_instruction_is_normalized(self):
         d = MockDecisionEngine().evaluate("fix   the\n  bug", REPO)
         assert d.micro_instruction == "fix the bug"
+
+
+class TestMockRoutingWordBoundaries:
+    """#105: keyword routing matches tokens, not substrings."""
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            "address the config",
+            "prefix the log line",
+            "explaining the bug to me",
+        ],
+    )
+    def test_false_positive_substrings_escalate(self, prompt: str):
+        d = MockDecisionEngine().evaluate(prompt, REPO)
+        assert d.intent == IntentType.UNCLEAR_ESCALATE
+
+    def test_real_tokens_still_route(self):
+        assert (
+            MockDecisionEngine().evaluate("please add a test", REPO).intent
+            == IntentType.CODE_MODIFICATION
+        )
+        assert (
+            MockDecisionEngine().evaluate("what does calculate_tax do", REPO).intent
+            == IntentType.EXPLANATION
+        )
+
+
+def _laya_with_answers(answers: dict):
+    from janus.system1.laya_engine import LayaDecisionEngine
+
+    class StubAgent:
+        def predict(self, state, questions):
+            return {"answers": answers}
+
+    settings = JanusSettings(s1_backend="laya")
+    engine = LayaDecisionEngine.__new__(LayaDecisionEngine)
+    engine._settings = settings
+    engine._agent = StubAgent()
+    return engine
+
+
+def _modify_answers() -> dict:
+    return {
+        "intent:code_modification": {"noul": 0.9},
+        "intent:explanation": {"noul": 0.1},
+        "intent:direct_action": {"noul": 0.05},
+        "intent:unclear_escalate": {"noul": 0.05},
+    }
+
+
+class TestLayaPathBoundaries:
+    """#106: path pinning uses token/path boundaries, not substrings."""
+
+    REPO = (
+        "data.py def load_data()\n"
+        "a.py def a()\n"
+        "myutil.py def helper()\n"
+        "util.py def util()\n"
+    )
+
+    def test_data_py_does_not_pin_a_py(self):
+        engine = _laya_with_answers(_modify_answers())
+        d = engine.evaluate("fix data.py", self.REPO)
+        assert d.target_files == ["data.py"]
+        assert "a.py" not in d.target_files
+
+    def test_myutil_py_does_not_pin_util_py(self):
+        engine = _laya_with_answers(_modify_answers())
+        d = engine.evaluate("fix myutil.py", self.REPO)
+        assert d.target_files == ["myutil.py"]
+        assert "util.py" not in d.target_files
+
+    def test_full_relative_path_still_pins(self):
+        engine = _laya_with_answers(_modify_answers())
+        repo = "src/myutil.py def helper()\n"
+        d = engine.evaluate("fix src/myutil.py", repo)
+        assert d.target_files == ["src/myutil.py"]
+        assert d.anchored is True
+
+    def test_contained_basename_does_not_pin_without_anchor(self):
+        engine = _laya_with_answers(_modify_answers())
+        repo = "util.py def helper()\n"
+        d = engine.evaluate("fix myutil.py", repo)
+        assert d.target_files == []
+        assert d.intent == IntentType.UNCLEAR_ESCALATE
+
+
+class TestJsSymbolTargeting:
+    """#100: JS signatures survive flattening and pin by word boundary."""
+
+    REPO = (
+        "src/calc.js export function calcTax(amount, rate) | "
+        "class Order | const helper = (x) => x * 2;"
+    )
+
+    def test_js_arrow_symbol_pins_file_and_symbol(self):
+        engine = _laya_with_answers(_modify_answers())
+        d = engine.evaluate("fix helper", self.REPO)
+        assert d.intent == IntentType.CODE_MODIFICATION
+        assert "helper" in d.target_symbols
+        assert "src/calc.js" in d.target_files
+
+    def test_js_class_and_function_symbols_pin(self):
+        engine = _laya_with_answers(_modify_answers())
+        d = engine.evaluate("fix Order and calcTax", self.REPO)
+        assert set(d.target_symbols) >= {"Order", "calcTax"}
+        assert "src/calc.js" in d.target_files
+
+    def test_js_symbol_word_boundary_rejects_prefix(self):
+        engine = _laya_with_answers(_modify_answers())
+        d = engine.evaluate("fix helperish", self.REPO)
+        assert d.target_symbols == []
+        assert d.intent == IntentType.UNCLEAR_ESCALATE

@@ -57,12 +57,16 @@ def parse_patches(text: str) -> list[PatchBlock]:
     patches: list[PatchBlock] = []
     pending_file: str | None = None
     i = 0
+    # Single-pass replacement for the old lines[:idx] lookbehind: raw marker
+    # depth tracks whether a file: header is inside an abandoned/open block,
+    # preserving the exact legacy behavior in O(n).
+    depth = 0
 
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
 
-        if stripped.startswith(FILE_PREFIX) and not _in_block(lines, i):
+        if stripped.startswith(FILE_PREFIX) and depth == 0:
             pending_file = stripped[len(FILE_PREFIX):].strip() or None
             i += 1
             continue
@@ -78,25 +82,26 @@ def parse_patches(text: str) -> list[PatchBlock]:
                         replace_block=replace,
                     )
                 )
+            consumed = max(1, consumed)
+            depth = _advance_depth(lines, i, i + consumed, depth)
             # Skip past whatever we consumed (whole block, or to end on malformed).
             i += consumed
             pending_file = None
             continue
 
+        depth = _advance_depth(lines, i, i + 1, depth)
         i += 1
 
     return patches
 
 
-def _in_block(lines: list[str], idx: int) -> bool:
-    """Cheap lookbehind: is this line already inside an open SEARCH block?"""
-    depth = 0
-    for prev in lines[:idx]:
-        if _is_search(prev):
+def _advance_depth(lines: list[str], start: int, stop: int, depth: int) -> int:
+    for line in lines[start:stop]:
+        if _is_search(line):
             depth += 1
-        elif _is_replace(prev):
+        elif _is_replace(line):
             depth = max(0, depth - 1)
-    return depth > 0
+    return depth
 
 
 def _read_block(lines: list[str], start: int) -> tuple[tuple[str, str] | None, int]:

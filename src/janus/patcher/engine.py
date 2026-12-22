@@ -10,6 +10,7 @@ Matching ladder (in order):
   4. PatchApplicationError — no fuzzy guessing beyond that.
 """
 
+from janus.context.ast_pruner import language_for_path
 from janus.core.types import PatchBlock
 from janus.patcher.parser import split_lines
 
@@ -68,6 +69,32 @@ def apply_patch(content: str, patch: PatchBlock) -> str:
             ) from e
 
 
+def _find_all_matches(haystack: list[str], needle: list[str]) -> list[int]:
+    """KMP over normalized lines: linear O(file + search), no window rescans."""
+    if not needle:
+        return list(range(len(haystack) + 1))
+    lps = [0] * len(needle)
+    j = 0
+    for i in range(1, len(needle)):
+        while j > 0 and needle[i] != needle[j]:
+            j = lps[j - 1]
+        if needle[i] == needle[j]:
+            j += 1
+        lps[i] = j
+
+    matches: list[int] = []
+    j = 0
+    for i, item in enumerate(haystack):
+        while j > 0 and item != needle[j]:
+            j = lps[j - 1]
+        if item == needle[j]:
+            j += 1
+        if j == len(needle):
+            matches.append(i - len(needle) + 1)
+            j = lps[j - 1]
+    return matches
+
+
 def _apply_normalized(content: str, patch: PatchBlock) -> str:
     file_lines = split_lines(content)
     if file_lines and file_lines[-1] == "":  # trailing newline artifact
@@ -75,12 +102,8 @@ def _apply_normalized(content: str, patch: PatchBlock) -> str:
     search_lines = split_lines(patch.search_block)
     norm_search = _normalize(search_lines)
     span = len(search_lines)
-
-    matches: list[int] = []
-    for start in range(0, len(file_lines) - span + 1):
-        window = _normalize(file_lines[start : start + span])
-        if window == norm_search:
-            matches.append(start)
+    norm_file = _normalize(file_lines)
+    matches = _find_all_matches(norm_file, norm_search)
 
     if not matches:
         raise PatchApplicationError("search block not found (exact or normalized)")
@@ -125,7 +148,7 @@ def _apply_ast_anchored(content: str, patch: PatchBlock) -> str:
         skeleton as _skel,  # noqa: F401  (registry warmup import)
     )
 
-    lang = "python" if patch.file_path.endswith(".py") else None
+    lang = language_for_path(patch.file_path)
     search_src = _code_slices(patch.search_block)
     replace_src = _code_slices(patch.replace_block)
 
@@ -149,6 +172,14 @@ def _apply_ast_anchored(content: str, patch: PatchBlock) -> str:
     node = _find(content, names[0], lang)
     if node is None:
         raise PatchApplicationError("AST anchor symbol not found in file")
+    replace_node = _find(replace_src, names[0], lang)
+    if replace_node is None:
+        raise PatchApplicationError("AST anchor replace-block symbol not found")
+    if replace_node.type != node.type:
+        raise PatchApplicationError(
+            "AST anchor symbol kind mismatch: "
+            f"{node.type!r} vs {replace_node.type!r}"
+        )
 
     new_def = extract_symbol(replace_src, names[0], lang)
     if new_def is None:
@@ -163,30 +194,9 @@ def _apply_ast_anchored(content: str, patch: PatchBlock) -> str:
 def _defined_symbol_names(source: str, language: str) -> list[str]:
     """Names of function/class symbols a snippet defines (deduped, ordered)."""
 
-    from janus.context.ast_pruner import _PARSERS, _SPECS  # registry access
+    from janus.context.ast_pruner import symbol_names
 
-    if language not in _PARSERS:
-        return []
-    spec = _SPECS[language]
-    root = _PARSERS[language].parse(source.encode("utf-8", errors="replace")).root_node
-    names: list[str] = []
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        cand = node
-        if node.type in spec.wrapper_kinds:
-            inner = node.child_by_field_name(spec.wrapper_field)
-            if inner is not None:
-                cand = inner
-        if cand.type in spec.symbol_kinds and spec.is_symbol(cand):
-            nm = cand.child_by_field_name("name")
-            if nm is not None:
-                raw = source.encode("utf-8", errors="replace")
-                name = raw[nm.start_byte : nm.end_byte].decode("utf-8", errors="replace")
-                if name not in names:
-                    names.append(name)
-        stack.extend(node.children)
-    return names
+    return symbol_names(source, language)
 
 
 def apply_all(content: str, patches: list[PatchBlock]) -> str:

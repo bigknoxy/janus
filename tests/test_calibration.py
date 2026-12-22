@@ -72,3 +72,34 @@ if __name__ == "__main__":
     import pytest
 
     pytest.main([__file__, "-v"])
+
+
+def test_calibration_cache_hits_and_invalidates_on_mtime(tmp_path, monkeypatch):
+    """#109: calibration is cached by path+mtime; edits still take effect."""
+    import os
+    from pathlib import Path
+
+    from janus.system1 import laya_engine
+
+    cal = tmp_path / "calibration.json"
+    cal.write_text(json.dumps({"fitted_temperature": 0.5}))
+    reads: list[Path] = []
+    original_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args, **kwargs):
+        reads.append(self)
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    first = laya_engine._apply_calibration(_scores(), (cal,))
+    assert len(reads) == 1
+    again = laya_engine._apply_calibration(_scores(), (cal,))
+    assert len(reads) == 1
+    assert again == first
+
+    cal.write_text(json.dumps({"fitted_temperature": 2.0}))
+    st = cal.stat()
+    os.utime(cal, (st.st_atime + 10, st.st_mtime + 10))
+    updated = laya_engine._apply_calibration(_scores(), (cal,))
+    assert len(reads) == 2
+    assert updated != first
