@@ -143,9 +143,6 @@ def mine_commit(
     }
     parent_tree.update(shim_src)
 
-    # whole-repo test tree at HEAD: tests may import siblings' helpers
-    tree_files(repo, parent, "tests/")
-
     fixed_tests = tree_files(repo, sha, "tests/")
     file_names = ", ".join(Path(f).name for f in src_files)
 

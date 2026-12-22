@@ -1,8 +1,11 @@
+
+
 """Repo map coverage for JavaScript sources (#100) and mtime/size caching (#110)."""
 
 import os
+from pathlib import Path
 
-from janus.context.repo_map import repo_map
+from janus.context.repo_map import _flatten, repo_map
 
 JS_CALC = '''import { tax } from "./rates.js";
 
@@ -80,3 +83,60 @@ def test_repo_map_cache_invalidates_on_mtime_even_same_size(tmp_path, monkeypatc
     third = repo_map(str(tmp_path))
     assert calls == 2
     assert "def two()" in third
+
+
+def test_repo_map_ranks_source_before_tests_and_skips_ignored(tmp_path: Path):
+    (tmp_path / "a.py").write_text(
+        "import os\nfrom x import y\n\nasync def go():\n    return 1\n"
+        "class C:\n    pass\n\ndef top():\n    pass\n"
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "b.py").write_text("def nested():\n    return 2\n")
+    (tmp_path / "test_a.py").write_text("def test_x():\n    assert True\n")
+    for ignored in (".git", ".venv", "__pycache__"):
+        d = tmp_path / ignored
+        d.mkdir()
+        (d / "secret.py").write_text("def secret():\n    pass\n")
+    (tmp_path / "bad.py").write_bytes(b"\xff\xfe\x00")
+
+    out = repo_map(str(tmp_path))
+    lines = out.splitlines()
+    assert lines[0].startswith("a.py ")
+    assert any(ln.startswith("src/b.py ") for ln in lines)
+    assert lines[-1].startswith("test_a.py ")
+    assert "secret.py" not in out
+    assert "bad.py" not in out
+    assert "def top(" in out
+    assert "import os" in out
+    assert "from x import y" in out
+    assert "async def go(" in out
+    assert "class C" in out
+    assert "return 1" not in out
+
+
+def test_repo_map_custom_exts_and_zero_budget(tmp_path: Path):
+    (tmp_path / "m.js").write_text("export function calc(x) {\n  return x;\n}\n")
+    (tmp_path / "m.py").write_text("def f():\n    return 1\n")
+    only_js = repo_map(str(tmp_path), exts={".js"})
+    assert "m.js" in only_js and "m.py" not in only_js
+    assert repo_map(str(tmp_path), max_chars=0) == ""
+
+
+def test_flatten_filters_noise_and_caps_length():
+    skel = "\n".join(
+        [
+            "import os",
+            "from pkg import thing",
+            "def f():",
+            "    pass",
+            "class C:",
+            "async def g():",
+            "noise = 1",
+            "return f()",
+        ]
+    )
+    flat = _flatten(skel)
+    assert flat.startswith("import os | from pkg import thing | def f(): | class C:")
+    assert "async def g():" in flat
+    assert "noise" not in flat
+    assert len(_flatten("def " + "x" * 300)) <= 240

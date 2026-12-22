@@ -15,12 +15,10 @@ on:
 
 permissions:
   contents: read
-  security-events: write
-  pull-requests: write
 
 jobs:
   security:
-    uses: bigknoxy/.github/.github/workflows/security-reusable.yml@main
+    uses: bigknoxy/.github/.github/workflows/security-reusable.yml@08f99f1b1eab9e1674aafaa95a6ecaeed06ab18f # main @ 2026-12-08
     permissions:
       contents: read
       security-events: write   # SARIF upload (CodeQL)
@@ -78,6 +76,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       security-events: write
       id-token: write
     steps:
