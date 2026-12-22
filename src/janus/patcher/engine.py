@@ -113,7 +113,9 @@ def _apply_normalized(content: str, patch: PatchBlock) -> str:
         )
 
     start = matches[0]
-    replace_lines = split_lines(patch.replace_block)
+    replace_lines = (
+        [] if patch.replace_block == "" else split_lines(patch.replace_block)
+    )
     new_lines = file_lines[:start] + replace_lines + file_lines[start + span :]
     trailing = "\n" if content.endswith("\n") else ""
     # (replace_lines already split; empty replace deletes the matched span)

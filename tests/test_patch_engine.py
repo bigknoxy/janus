@@ -122,6 +122,17 @@ class TestEngineNormalized:
             apply_patch(content, patch)
 
 
+
+    def test_normalized_empty_replace_deletes_matched_span(self):
+        content = "a = 1\nb = 2\n"
+        patch = PatchBlock(
+            file_path="f.py",
+            search_block="  b = 2",  # indentation drift -> tier 2 normalized match
+            replace_block="",
+        )
+        assert apply_patch(content, patch) == "a = 1\n"
+
+
 class TestASTAnchored:
     """Tier 3: when text matching fails, anchor by the shared symbol's AST
     span (information the pruner already knows; free, deterministic)."""
