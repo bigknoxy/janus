@@ -98,9 +98,18 @@ def _safe_path(repo_root: str, rel: str) -> Path:
     return resolved
 
 
+def _is_sensitive_part(part: str) -> bool:
+    lowered = part.lower()
+    return (
+        lowered in _SENSITIVE_PARTS
+        or lowered.startswith(".env.")
+        or lowered == ".envrc"
+    )
+
+
 def _is_sensitive_path(rel: str, resolved: Path, root: Path) -> bool:
     parts = list(Path(rel).parts) + list(resolved.relative_to(root).parts)
-    return any(part.lower() in _SENSITIVE_PARTS for part in parts)
+    return any(_is_sensitive_part(part) for part in parts)
 
 
 def _is_verification_input(rel: str) -> bool:
@@ -128,7 +137,7 @@ def _walk_repo_files(repo_root: str) -> list[str]:
     rels: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
-            name for name in dirnames if name.lower() not in _SENSITIVE_PARTS
+            name for name in dirnames if not _is_sensitive_part(name)
         )
         for name in sorted(filenames):
             full = Path(dirpath) / name
@@ -192,7 +201,7 @@ def _snapshot_verification_inputs(
     command_refs = _command_referenced_paths(repo_root, verify_command)
     snapshot: dict[str, bytes] = {}
     for rel in _walk_repo_files(repo_root):
-        if any(part.lower() in _SENSITIVE_PARTS for part in Path(rel).parts):
+        if any(_is_sensitive_part(part) for part in Path(rel).parts):
             continue
         protected = _is_verification_input(rel) or (
             rel in command_refs and rel not in writable
@@ -299,6 +308,31 @@ def _atomic_write(path: Path, content: str) -> None:
         raise
 
 
+def _verify_module_shadow_names(verify_command: str) -> set[str]:
+    """Module names an S2-created file could shadow for the verify command."""
+    try:
+        tokens = shlex.split(verify_command)
+    except ValueError:
+        tokens = verify_command.split()
+    names: set[str] = set()
+    if tokens and Path(tokens[0]).name == "pytest":
+        names.update({"pytest", "_pytest"})
+    for idx, token in enumerate(tokens):
+        if token == "-m" and idx + 1 < len(tokens):
+            names.add(tokens[idx + 1].split(".")[0])
+    return {name for name in names if name.isidentifier()}
+
+
+def _is_verifier_shadow(rel: str, verify_command: str) -> bool:
+    path = Path(rel)
+    stems: set[str] = set()
+    if path.suffix == ".py":
+        stems.add(path.stem)
+    if path.name == "__init__.py" and path.parent.name:
+        stems.add(path.parent.name)
+    return bool(stems & _verify_module_shadow_names(verify_command))
+
+
 def _whole_slice_fallback(raw: str, slices: dict[str, str]) -> list[PatchBlock]:
     """A real qwen3-4b failure mode (harvested 2026-09-24): the model
     replies `file: <path>` + the full corrected slice with no markers.
@@ -325,14 +359,12 @@ def _whole_slice_fallback(raw: str, slices: dict[str, str]) -> list[PatchBlock]:
             original = extract_symbol(slices[rel], name, lang)
             replacement = extract_symbol(body, name, lang)
             if original is None or replacement is None:
-                parts = []
-                break
+                return []
             parts.append(
                 PatchBlock(
                     file_path=rel, search_block=original, replace_block=replacement
                 )
             )
-    if len(parts) > 1:
         return parts
     return [PatchBlock(file_path=rel, search_block=slices[rel], replace_block=body)]
 
@@ -582,15 +614,8 @@ class PipelineOrchestrator:
                     arbitration=arbitration,
                 )
 
-            # Failed verification: reset the tree before the next attempt
-            # (and before final report) so attempts never compound.
-            restore_failures = self._restore(originals, repo_root, original_modes)
-            if restore_failures:
-                return _rollback_report(
-                    restore_failures,
-                    "",
-                    "verification failed and rollback incomplete",
-                )
+            # Failed verification: the next attempt's top-of-loop reset (or
+            # the final _finish_failure) restores originals exactly once.
             repair_note = triage_failure(verification, repo_root)
             last_error = repair_note
 
@@ -757,6 +782,14 @@ class PipelineOrchestrator:
                 raise PatchApplicationError(
                     f"patch target not in collected slices: {target!r}"
                 )
+            if (
+                not path.exists()
+                and canonical not in allowed_canonical
+                and _is_verifier_shadow(canonical, self._settings.verify_command)
+            ):
+                raise PatchApplicationError(
+                    f"refusing to create a verifier-shadowing file: {canonical!r}"
+                )
             by_canonical.setdefault(canonical, []).append(patch)
             paths_by_canonical.setdefault(canonical, path)
 
@@ -771,7 +804,8 @@ class PipelineOrchestrator:
                 original = pending_originals[canonical]
             else:
                 try:
-                    original = path.read_text(encoding="utf-8")
+                    with path.open("r", encoding="utf-8", newline="") as handle:
+                        original = handle.read()
                     pending_modes[canonical] = stat.S_IMODE(path.stat().st_mode)
                 except FileNotFoundError:
                     original = None
@@ -787,6 +821,12 @@ class PipelineOrchestrator:
                 new_content = "\n".join(p.replace_block for p in file_patches)
             else:
                 new_content = apply_all(original, file_patches)
+            try:
+                new_content.encode("utf-8")
+            except UnicodeError as e:
+                raise PatchApplicationError(
+                    f"replacement for {canonical} is not valid UTF-8: {e}"
+                ) from e
             plans[canonical] = (path, new_content)
 
         originals.update(pending_originals)
@@ -837,14 +877,14 @@ class PipelineOrchestrator:
                 if content is None:
                     path.unlink(missing_ok=True)
                 else:
-                    if not path.exists() or path.is_symlink():
-                        if path.is_symlink():
-                            path.unlink()
-                        path.parent.mkdir(parents=True, exist_ok=True)
+                    if path.is_symlink():
+                        path.unlink()
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("w", encoding="utf-8", newline="") as handle:
+                        handle.write(content)
                     mode = original_modes.get(rel)
-                    if mode is not None and path.exists():
+                    if mode is not None:
                         path.chmod(mode)
-                    path.write_text(content, encoding="utf-8")
             except (OSError, PatchApplicationError):
                 failures.append(rel)
         return failures

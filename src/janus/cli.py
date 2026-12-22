@@ -34,7 +34,6 @@ console = Console()
 
 EXIT_SUCCESS = 0
 EXIT_ROLLED_BACK = 1
-EXIT_USAGE_ERROR = 2  # Typer/Click owns this code
 EXIT_ESCALATE = 3
 EXIT_ROLLBACK_INCOMPLETE = 4
 EXIT_INTERNAL_ERROR = 5
@@ -112,29 +111,29 @@ def run(
     Exit codes: 0 success/no-op, 1 failed and rolled back, 2 CLI usage
     error (Typer/Click), 3 escalated, 4 rollback incomplete, 5 internal error.
     """
-    if prompt is None:
-        prompt = typer.prompt("What should Janus do")
-
-    overrides: dict[str, object] = {}
-    if s1_backend is not None:
-        overrides["s1_backend"] = s1_backend
-    if model:
-        overrides["s2_model"] = model
-    if s2_url:
-        overrides["s2_base_url"] = s2_url
-    if threshold is not None:
-        overrides["confidence_threshold"] = threshold
-    settings = JanusSettings(**overrides)  # type: ignore[arg-type]
-
-    root_path = str(Path(root).resolve())
-    summary = repo_map(root_path)
-
-    orchestrator = PipelineOrchestrator(
-        s1=_build_s1(settings),
-        s2=LocalGenerativeEngine(settings),
-        settings=settings,
-    )
     try:
+        if prompt is None:
+            prompt = typer.prompt("What should Janus do")
+
+        overrides: dict[str, object] = {}
+        if s1_backend is not None:
+            overrides["s1_backend"] = s1_backend
+        if model:
+            overrides["s2_model"] = model
+        if s2_url:
+            overrides["s2_base_url"] = s2_url
+        if threshold is not None:
+            overrides["confidence_threshold"] = threshold
+        settings = JanusSettings(**overrides)  # type: ignore[arg-type]
+
+        root_path = str(Path(root).resolve())
+        summary = repo_map(root_path)
+
+        orchestrator = PipelineOrchestrator(
+            s1=_build_s1(settings),
+            s2=LocalGenerativeEngine(settings),
+            settings=settings,
+        )
         report = orchestrator.run(prompt, root_path, summary)
 
         if (
@@ -149,13 +148,16 @@ def run(
                 update={"intent": IntentType.CODE_MODIFICATION, "requires_s2": True}
             )
             report = orchestrator.run_forced(forced, root_path)
+        exit_code = _render_report(report)
+    except typer.Abort:
+        raise
     except Exception:
         # Internal bugs stay loud (traceback on stderr) but must not share the
         # clean-rollback exit code with a typed FAILED_ROLLED_BACK report.
         console.print_exception()
         raise typer.Exit(code=EXIT_INTERNAL_ERROR) from None
 
-    raise typer.Exit(code=_render_report(report))
+    raise typer.Exit(code=exit_code)
 
 
 @app.command()
