@@ -9,6 +9,7 @@ Exit codes for `janus run`:
   2 — reserved for CLI usage/parameter errors (from Typer/Click)
   3 — escalated for clarification (escalate)
   4 — rollback incomplete (rollback_incomplete)
+  5 — internal error (uncaught crash, traceback printed)
 """
 
 import sys
@@ -36,6 +37,7 @@ EXIT_ROLLED_BACK = 1
 EXIT_USAGE_ERROR = 2  # Typer/Click owns this code
 EXIT_ESCALATE = 3
 EXIT_ROLLBACK_INCOMPLETE = 4
+EXIT_INTERNAL_ERROR = 5
 
 
 def _build_s1(settings: JanusSettings) -> DecisionEngineProtocol:
@@ -108,7 +110,7 @@ def run(
     """Route a request through the dual-core pipeline.
 
     Exit codes: 0 success/no-op, 1 failed and rolled back, 2 CLI usage
-    error (Typer/Click), 3 escalated, 4 rollback incomplete.
+    error (Typer/Click), 3 escalated, 4 rollback incomplete, 5 internal error.
     """
     if prompt is None:
         prompt = typer.prompt("What should Janus do")
@@ -132,20 +134,26 @@ def run(
         s2=LocalGenerativeEngine(settings),
         settings=settings,
     )
-    report = orchestrator.run(prompt, root_path, summary)
+    try:
+        report = orchestrator.run(prompt, root_path, summary)
 
-    if (
-        report.status == RunStatus.ESCALATE
-        and not yes
-        and sys.stdin.isatty()
-        and typer.confirm(f"{report.message}\nProceed anyway with a best-effort attempt?")
-    ):
-        # Best-effort: strip the modulation gate by forcing the intent and
-        # re-running; S2 still gets nothing unless S1 meant modification.
-        forced = report.decision.model_copy(
-            update={"intent": IntentType.CODE_MODIFICATION, "requires_s2": True}
-        )
-        report = orchestrator.run_forced(forced, root_path)
+        if (
+            report.status == RunStatus.ESCALATE
+            and not yes
+            and sys.stdin.isatty()
+            and typer.confirm(f"{report.message}\nProceed anyway with a best-effort attempt?")
+        ):
+            # Best-effort: strip the modulation gate by forcing the intent and
+            # re-running; S2 still gets nothing unless S1 meant modification.
+            forced = report.decision.model_copy(
+                update={"intent": IntentType.CODE_MODIFICATION, "requires_s2": True}
+            )
+            report = orchestrator.run_forced(forced, root_path)
+    except Exception:
+        # Internal bugs stay loud (traceback on stderr) but must not share the
+        # clean-rollback exit code with a typed FAILED_ROLLED_BACK report.
+        console.print_exception()
+        raise typer.Exit(code=EXIT_INTERNAL_ERROR) from None
 
     raise typer.Exit(code=_render_report(report))
 

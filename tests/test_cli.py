@@ -108,3 +108,17 @@ def test_doctor_uses_env_s1_backend(monkeypatch, tmp_path):
     assert result.exit_code == 0, result.output
     assert "system1 (mock)" in result.output
     assert "system1 (laya)" not in result.output
+
+
+def test_unexpected_internal_error_has_distinct_exit_code(tmp_path, monkeypatch):
+    (tmp_path / "mod.py").write_text("x = 1\n")
+    monkeypatch.setenv("JANUS_S1_BACKEND", "mock")
+
+    def boom(self, *a, **k):
+        raise TypeError("internal bug")
+
+    monkeypatch.setattr(cli.PipelineOrchestrator, "run", boom)
+    result = CliRunner().invoke(
+        cli.app, ["run", "fix mod.py", "--root", str(tmp_path)]
+    )
+    assert result.exit_code == 5, result.output

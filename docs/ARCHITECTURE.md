@@ -105,6 +105,7 @@ external claim runs with the calibration deployed.
 | `2` | CLI usage/parameter error (reserved by Typer/Click) |
 | `3` | escalated for clarification (`escalate`) |
 | `4` | rollback incomplete (`rollback_incomplete`) |
+| `5` | internal error (uncaught exception; traceback printed) |
 
 `--s1-backend` has no CLI default: when omitted, settings (and therefore
 `JANUS_S1_BACKEND` / `.env`) choose the backend.
