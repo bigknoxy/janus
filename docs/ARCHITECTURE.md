@@ -90,3 +90,16 @@ unsafe penalty, not prediction loss): T=0.74 drops the gate's escalation
 32/41 → 12/41, takes external escalations to **0/20**, and leaves route
 accuracy identical (0.878). The door is open; the re-test of the
 external claim runs with the calibration deployed.
+
+## CLI exit codes
+
+`janus run` distinguishes outcomes for scripts:
+
+| Exit | Meaning |
+|---|---|
+| `0` | success or no-op (`patched_verified`, `read_only`, `direct_action`) |
+| `1` | failed and rolled back (`failed_rolled_back`) |
+| `2` | escalated for clarification (`escalate`) |
+
+`--s1-backend` has no CLI default: when omitted, settings (and therefore
+`JANUS_S1_BACKEND` / `.env`) choose the backend.

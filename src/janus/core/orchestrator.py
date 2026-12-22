@@ -10,6 +10,10 @@ Escalation and non-modification intents return immediately without any
 generative inference.
 """
 
+import contextlib
+import os
+import shlex
+import tempfile
 from enum import StrEnum
 from pathlib import Path
 
@@ -33,6 +37,44 @@ from janus.system2.prompt_templates import build_user_prompt
 from janus.verification.runner import VerificationRunner
 from janus.verification.triage import triage_failure
 
+# Locations that no S2 patch may ever write to, even when a target or slice
+# points at them. Model output is untrusted BY DESIGN.
+_SENSITIVE_PARTS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        ".env",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "node_modules",
+        ".github",
+    }
+)
+
+# Files/directories that are verification inputs: changing them could make a
+# failing suite pass without fixing the code under test.
+_VERIFICATION_DIRS = frozenset({"tests", "__tests__", "test"})
+_VERIFICATION_FILES = frozenset(
+    {
+        "conftest.py",
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "setup.py",
+        "noxfile.py",
+        "sitecustomize.py",
+        "usercustomize.py",
+    }
+)
+
 
 def _safe_path(repo_root: str, rel: str) -> Path:
     """Resolve a patch/slice target and refuse escapes from the repo.
@@ -40,11 +82,157 @@ def _safe_path(repo_root: str, rel: str) -> Path:
     P0-1 (audit 2026-09-24): model output is untrusted BY DESIGN; the
     write path must enforce that belief.
     """
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise PatchApplicationError(f"malformed target path: {rel!r}")
+    if Path(rel).is_absolute():
+        raise PatchApplicationError(f"absolute target path refused: {rel!r}")
     root = Path(repo_root).resolve()
-    resolved = (root / rel).resolve()
+    try:
+        resolved = (root / rel).resolve()
+    except (OSError, ValueError) as e:
+        raise PatchApplicationError(f"malformed target path: {rel!r}") from e
     if resolved != root and root not in resolved.parents:
         raise PatchApplicationError(f"path escapes repo root: {rel!r}")
     return resolved
+
+
+def _is_sensitive_path(rel: str, resolved: Path, root: Path) -> bool:
+    parts = list(Path(rel).parts) + list(resolved.relative_to(root).parts)
+    return any(part.lower() in _SENSITIVE_PARTS for part in parts)
+
+
+def _is_verification_input(rel: str) -> bool:
+    path = Path(rel)
+    parts = [part.lower() for part in path.parts]
+    name = path.name.lower()
+    if any(part in _VERIFICATION_DIRS for part in parts):
+        return True
+    if name in _VERIFICATION_FILES or name.startswith("requirements"):
+        return True
+    if name.endswith(".pth"):
+        return True
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith(".test.js")
+        or name.endswith(".spec.js")
+        or name.endswith(".test.ts")
+        or name.endswith(".spec.ts")
+    )
+
+
+def _walk_repo_files(repo_root: str) -> list[str]:
+    root = Path(repo_root).resolve()
+    rels: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            name for name in dirnames if name.lower() not in _SENSITIVE_PARTS
+        )
+        for name in sorted(filenames):
+            full = Path(dirpath) / name
+            rels.append(full.relative_to(root).as_posix())
+    return rels
+
+
+def _command_referenced_paths(repo_root: str, verify_command: str) -> set[str]:
+    root = Path(repo_root).resolve()
+    try:
+        tokens = shlex.split(verify_command)
+    except ValueError:
+        tokens = verify_command.split()
+    refs: set[str] = set()
+    all_files = _walk_repo_files(repo_root)
+    for token in tokens:
+        stripped = token.strip().strip("'\"")
+        if not stripped or stripped.startswith("-") or stripped[0] in "|&;<>":
+            continue
+        try:
+            candidate = (root / stripped).resolve()
+            rel = candidate.relative_to(root)
+        except (OSError, ValueError):
+            continue
+        rel_posix = rel.as_posix()
+        if candidate.is_dir():
+            prefix = "" if rel_posix == "." else rel_posix.rstrip("/") + "/"
+            refs.update(
+                f for f in all_files if f == rel_posix or f.startswith(prefix)
+            )
+        elif candidate.is_file():
+            refs.add(rel_posix)
+    return refs
+
+
+def _snapshot_verification_inputs(
+    repo_root: str,
+    verify_command: str,
+    writable: set[str] | None = None,
+) -> dict[str, bytes]:
+    """Hash/bytes snapshot of tests, conftest, config and verify inputs."""
+    root = Path(repo_root).resolve()
+    writable = writable or set()
+    command_refs = _command_referenced_paths(repo_root, verify_command)
+    snapshot: dict[str, bytes] = {}
+    for rel in _walk_repo_files(repo_root):
+        if any(part.lower() in _SENSITIVE_PARTS for part in Path(rel).parts):
+            continue
+        protected = _is_verification_input(rel) or (
+            rel in command_refs and rel not in writable
+        )
+        if not protected:
+            continue
+        try:
+            snapshot[rel] = (root / rel).read_bytes()
+        except OSError:
+            continue
+    return snapshot
+
+
+def _verification_inputs_unchanged(
+    snapshot: dict[str, bytes],
+    repo_root: str,
+    verify_command: str,
+    writable: set[str] | None = None,
+) -> bool:
+    return (
+        _snapshot_verification_inputs(repo_root, verify_command, writable)
+        == snapshot
+    )
+
+
+def _restore_verification_inputs(
+    snapshot: dict[str, bytes],
+    repo_root: str,
+    verify_command: str,
+    writable: set[str] | None = None,
+) -> None:
+    current = _snapshot_verification_inputs(repo_root, verify_command, writable)
+    for rel in current:
+        if rel not in snapshot:
+            with contextlib.suppress(OSError, PatchApplicationError):
+                _safe_path(repo_root, rel).unlink(missing_ok=True)
+    for rel, data in snapshot.items():
+        path = _safe_path(repo_root, rel)
+        try:
+            if not path.exists() or path.read_bytes() != data:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        except OSError:
+            continue
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    """Write via a sibling temp file + os.replace so no partial file exists."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _whole_slice_fallback(raw: str, slices: dict[str, str]) -> list[PatchBlock]:
@@ -154,7 +342,14 @@ class PipelineOrchestrator:
     # ------------------------------------------------------------------
 
     def run_modify(self, decision: System1Decision, repo_root: str) -> RunReport:
-        slices = self._collect_slices(decision, repo_root)
+        try:
+            slices = self._collect_slices(decision, repo_root)
+        except PatchApplicationError as e:
+            return RunReport(
+                status=RunStatus.ESCALATE,
+                decision=decision,
+                message=f"refusing target: {e}",
+            )
         if not slices:
             return RunReport(
                 status=RunStatus.ESCALATE,
@@ -163,11 +358,47 @@ class PipelineOrchestrator:
             )
         slices = _fit_slices(slices)
 
+        root = Path(repo_root).resolve()
+        writable: set[str] = set()
+        for rel in slices:
+            try:
+                writable.add(_safe_path(repo_root, rel).relative_to(root).as_posix())
+            except (PatchApplicationError, ValueError):
+                continue
+        verification_snapshot = _snapshot_verification_inputs(
+            repo_root, self._settings.verify_command, writable
+        )
+
         originals: dict[str, str | None] = {}  # None = file did not exist
         repair_note: str | None = None
         last_error = ""
 
-        for _attempt in range(1 + self._settings.max_repair_attempts):
+        def _verification_tampered() -> bool:
+            changed = not _verification_inputs_unchanged(
+                verification_snapshot, repo_root, self._settings.verify_command, writable
+            )
+            if changed:
+                _restore_verification_inputs(
+                    verification_snapshot,
+                    repo_root,
+                    self._settings.verify_command,
+                    writable,
+                )
+            return changed
+
+        def _tamper_report() -> RunReport:
+            self._restore(originals, repo_root)
+            return RunReport(
+                status=RunStatus.FAILED_ROLLED_BACK,
+                decision=decision,
+                repair_note=repair_note,
+                message="verification inputs changed during S2; originals restored",
+            )
+
+        for attempt in range(1 + self._settings.max_repair_attempts):
+            if attempt > 0:
+                # Every repair attempt starts from the original snapshot.
+                self._restore(originals, repo_root)
             prompt = build_user_prompt(
                 decision.micro_instruction, slices, repair_note=repair_note
             )
@@ -189,9 +420,13 @@ class PipelineOrchestrator:
             except (GenerationError, PatchParseError) as e:
                 # Model-side failures are retry data. Everything else is a
                 # bug in OUR code and must crash loudly (P0-3).
+                if _verification_tampered():
+                    return _tamper_report()
                 last_error = f"{type(e).__name__}: {e}"
                 repair_note = f"generation failed: {last_error}"
                 continue
+            if _verification_tampered():
+                return _tamper_report()
             if not patches:
                 patches = _whole_slice_fallback(raw, slices)
             if not patches:
@@ -205,9 +440,14 @@ class PipelineOrchestrator:
             try:
                 self._apply_and_write(patches, repo_root, originals, set(slices))
             except PatchApplicationError as e:
+                self._restore(originals, repo_root)
+                if _verification_tampered():
+                    return _tamper_report()
                 last_error = str(e)
                 repair_note = f"patch did not match the code: {e}"
                 continue
+            if _verification_tampered():
+                return _tamper_report()
 
             verification = self._runner.run(repo_root)
             if verification.passed:
@@ -220,6 +460,9 @@ class PipelineOrchestrator:
                     arbitration=arbitration,
                 )
 
+            # Failed verification: reset the tree before the next attempt
+            # (and before final report) so attempts never compound.
+            self._restore(originals, repo_root)
             repair_note = triage_failure(verification, repo_root)
             last_error = repair_note
 
@@ -270,30 +513,41 @@ class PipelineOrchestrator:
         self, decision: System1Decision, repo_root: str
     ) -> dict[str, str]:
         slices: dict[str, str] = {}
+        root = Path(repo_root).resolve()
         for rel in decision.target_files:
-            path = Path(repo_root) / rel
             try:
                 path = _safe_path(repo_root, rel)
+                if _is_sensitive_path(rel, path, root):
+                    raise PatchApplicationError(f"refusing sensitive target: {rel!r}")
                 source = path.read_text(encoding="utf-8")
             except PatchApplicationError:
-                raise  # traversal must not silently become "no slices"
-            except (OSError, UnicodeDecodeError):
+                raise  # traversal/sensitive must not silently become "no slices"
+            except (OSError, UnicodeDecodeError, ValueError):
                 continue
+            lang = (
+                "javascript"
+                if rel.endswith((".js", ".mjs", ".ts"))
+                else "python"
+            )
             symbols = decision.target_symbols
             if not symbols:
                 # Deterministic symbol targeting: prompt mentions a symbol
                 # named verbatim in the file -> slice it (works in mock too).
-                lang = "javascript" if rel.endswith((".js", ".mjs", ".ts")) else "python"
                 symbols = mentioned_symbols(decision.micro_instruction, source, lang)
             if symbols:
+                parts: list[str] = []
+                seen: set[str] = set()
                 for symbol in symbols:
-                    slice_ = extract_symbol(
-                        source,
-                        symbol,
-                        language="javascript" if rel.endswith((".js", ".mjs", ".ts")) else "python",
-                    )
+                    if symbol in seen:
+                        continue
+                    seen.add(symbol)
+                    slice_ = extract_symbol(source, symbol, language=lang)
                     if slice_ is not None:
-                        slices[rel] = slice_
+                        parts.append(slice_)
+                if parts:
+                    # Combine every mentioned symbol in stable order; a
+                    # prompt naming alpha and beta must not lose alpha.
+                    slices[rel] = "\n\n".join(parts)
             elif len(source) < 12_000:
                 # Small file: whole-file slice is the honest context.
                 slices[rel] = source
@@ -306,7 +560,6 @@ class PipelineOrchestrator:
                 # 2026-10-08: external fixtures point at click's
                 # _termui_impl.py, way over 12K, prompts name no symbol
                 # verbatim → zero slices → ESCALATE.)
-                lang = "javascript" if rel.endswith((".js", ".mjs", ".ts")) else "python"
                 cands: list[tuple[str, str]] = []
                 for name in symbol_names(source, lang):
                     slice_ = extract_symbol(source, name, language=lang)
@@ -333,9 +586,10 @@ class PipelineOrchestrator:
         originals: dict[str, str | None],
         candidate_files: set[str] | None = None,
     ) -> None:
-        """Apply in memory per file; write only if every patch for that
-        file applies. Originals are captured before the first write
-        (None = file did not exist → restore deletes it, restore-parity)."""
+        """Apply all file transforms in memory, then commit every file via
+        temp+os.replace. Target writes are restricted to collected slices
+        (new files may be created only outside sensitive/verification paths);
+        failures restore originals immediately."""
         by_file: dict[str, list[PatchBlock]] = {}
         known_files = {p.file_path for p in patches if p.file_path}
         universe = known_files | (candidate_files or set())
@@ -354,25 +608,67 @@ class PipelineOrchestrator:
                         )
             by_file.setdefault(target, []).append(patch)
 
-        for rel, file_patches in by_file.items():
-            path = _safe_path(repo_root, rel)
-            if rel not in originals:
+        root = Path(repo_root).resolve()
+        allowed_canonical: set[str] = set()
+        for rel in candidate_files or set():
+            try:
+                allowed_canonical.add(
+                    _safe_path(repo_root, rel).relative_to(root).as_posix()
+                )
+            except (PatchApplicationError, ValueError):
+                continue
+
+        plans: dict[str, tuple[Path, str]] = {}
+        pending_originals: dict[str, str | None] = {}
+        for raw_rel, file_patches in by_file.items():
+            path = _safe_path(repo_root, raw_rel)
+            if _is_sensitive_path(raw_rel, path, root):
+                raise PatchApplicationError(f"refusing sensitive target: {raw_rel!r}")
+            canonical = path.relative_to(root).as_posix()
+            if _is_verification_input(canonical):
+                raise PatchApplicationError(
+                    f"refusing to modify verification input: {canonical!r}"
+                )
+            if path.exists() and canonical not in allowed_canonical:
+                raise PatchApplicationError(
+                    f"patch target not in collected slices: {raw_rel!r}"
+                )
+            if canonical in originals:
+                original = originals[canonical]
+            elif canonical in pending_originals:
+                original = pending_originals[canonical]
+            else:
                 try:
-                    originals[rel] = path.read_text(encoding="utf-8")
+                    original = path.read_text(encoding="utf-8")
                 except FileNotFoundError:
-                    originals[rel] = None
+                    original = None
                 except (OSError, UnicodeDecodeError) as e:
-                    raise PatchApplicationError(f"cannot read {rel}: {e}") from e
-            if originals[rel] is None:
+                    raise PatchApplicationError(
+                        f"cannot read {raw_rel}: {e}"
+                    ) from e
+                pending_originals[canonical] = original
+            if original is None:
                 # Create-file semantics: concatenated replace blocks.
                 if any(p.search_block.strip() != "" for p in file_patches):
                     raise PatchApplicationError(
-                        f"{rel} does not exist; new files need empty search blocks"
+                        f"{raw_rel} does not exist; new files need empty search blocks"
                     )
                 new_content = "\n".join(p.replace_block for p in file_patches)
             else:
-                new_content = apply_all(originals[rel] or "", file_patches)
-            path.write_text(new_content, encoding="utf-8")
+                new_content = apply_all(original, file_patches)
+            plans[canonical] = (path, new_content)
+
+        originals.update(pending_originals)
+        try:
+            for _canonical, (path, new_content) in plans.items():
+                _atomic_write(path, new_content)
+        except Exception as e:
+            self._restore(originals, repo_root)
+            if isinstance(e, PatchApplicationError):
+                raise
+            if isinstance(e, OSError):
+                raise PatchApplicationError(f"write failed: {e}") from e
+            raise
 
     @staticmethod
     def _disambiguate_target(

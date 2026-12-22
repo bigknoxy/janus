@@ -2,6 +2,11 @@
 
   janus "fix calculate_tax in calc.py" --root .
   janus doctor --root .
+
+Exit codes for `janus run`:
+  0 — success or no-op (patched_verified, read_only, direct_action)
+  1 — failed and rolled back (failed_rolled_back)
+  2 — escalated for clarification (escalate)
 """
 
 import sys
@@ -23,6 +28,10 @@ from janus.system2.client import LocalGenerativeEngine
 
 app = typer.Typer(add_completion=False, no_args_is_help=False)
 console = Console()
+
+EXIT_SUCCESS = 0
+EXIT_ROLLED_BACK = 1
+EXIT_ESCALATE = 2
 
 
 def _build_s1(settings: JanusSettings) -> DecisionEngineProtocol:
@@ -59,14 +68,29 @@ def _render_report(report: RunReport) -> int:
     if report.verification is not None:
         body += f"\nverify: exit {report.verification.exit_code}"
     console.print(Panel(body, title=f"⚡ {report.status}", border_style=status_style))
-    return 0 if report.status == RunStatus.PATCHED_VERIFIED else 1
+    return _exit_code_for_status(report.status)
+
+
+def _exit_code_for_status(status: RunStatus) -> int:
+    if status in {
+        RunStatus.PATCHED_VERIFIED,
+        RunStatus.READ_ONLY,
+        RunStatus.DIRECT_ACTION,
+    }:
+        return EXIT_SUCCESS
+    if status == RunStatus.ESCALATE:
+        return EXIT_ESCALATE
+    return EXIT_ROLLED_BACK
 
 
 @app.command()
 def run(
     prompt: Annotated[str | None, typer.Argument(help="The request for Janus")] = None,
     root: Annotated[str, typer.Option(help="Repo root to operate on")] = ".",
-    s1_backend: Annotated[str, typer.Option(help="laya | mock")] = "mock",
+    s1_backend: Annotated[
+        str | None,
+        typer.Option(help="laya | mock (default: JANUS_S1_BACKEND / laya)"),
+    ] = None,
     model: Annotated[str | None, typer.Option(help="Override the S2 model")] = None,
     s2_url: Annotated[str | None, typer.Option(help="Override the S2 base URL")] = None,
     threshold: Annotated[
@@ -74,11 +98,16 @@ def run(
     ] = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip escalation prompts")] = False,
 ) -> None:
-    """Route a request through the dual-core pipeline."""
+    """Route a request through the dual-core pipeline.
+
+    Exit codes: 0 success/no-op, 1 failed and rolled back, 2 escalated.
+    """
     if prompt is None:
         prompt = typer.prompt("What should Janus do")
 
-    overrides: dict[str, object] = {"s1_backend": s1_backend}
+    overrides: dict[str, object] = {}
+    if s1_backend is not None:
+        overrides["s1_backend"] = s1_backend
     if model:
         overrides["s2_model"] = model
     if s2_url:
@@ -116,11 +145,17 @@ def run(
 @app.command()
 def doctor(
     root: Annotated[str, typer.Option()] = ".",
-    s1_backend: Annotated[str, typer.Option(help="laya | mock")] = "laya",
+    s1_backend: Annotated[
+        str | None,
+        typer.Option(help="laya | mock (default: JANUS_S1_BACKEND / laya)"),
+    ] = None,
     s2_url: Annotated[str | None, typer.Option()] = None,
 ) -> None:
     """Check the moving parts: Laya install, S2 endpoint, repo map."""
-    settings = JanusSettings(s1_backend=s1_backend)
+    overrides: dict[str, object] = {}
+    if s1_backend is not None:
+        overrides["s1_backend"] = s1_backend
+    settings = JanusSettings(**overrides)  # type: ignore[arg-type]
     if s2_url:
         settings = settings.model_copy(update={"s2_base_url": s2_url})
 
