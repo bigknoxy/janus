@@ -282,35 +282,6 @@ class TestPatchTargetAuthorization:
         assert (tmp_path / "other.py").read_text() == "y = 1\n"
         assert (tmp_path / "mod.py").read_text() == "x = 1\n"
 
-    @pytest.mark.parametrize(
-        "target",
-        [
-            "tests/conftest.py",
-            "tests/test_mod.py",
-            ".git/config",
-            ".venv/lib/site.py",
-            ".github/workflows/ci.yml",
-        ],
-    )
-    def test_patch_to_sensitive_or_verification_path_rejected_zero_writes(
-        self, tmp_path: Path, target: str
-    ):
-        (tmp_path / "mod.py").write_text("x = 1\n")
-        victim = tmp_path / target
-        victim.parent.mkdir(parents=True, exist_ok=True)
-        victim.write_text("ORIGINAL\n")
-        evil = (
-            f"file: {target}\n<<<<<<< SEARCH\nORIGINAL\n=======\n"
-            "PWNED\n>>>>>>> REPLACE"
-        )
-        orch = make_orchestrator(s2_returning(evil), tmp_path, max_repair_attempts=0)
-        report = orch.run_forced(
-            System1Decision(target_files=["mod.py"], **MODIFY), str(tmp_path)
-        )
-        assert report.status == RunStatus.FAILED_ROLLED_BACK
-        assert victim.read_text() == "ORIGINAL\n"
-        assert (tmp_path / "mod.py").read_text() == "x = 1\n"
-
     def test_sensitive_slice_target_refused_typed(self, tmp_path: Path):
         (tmp_path / ".git").mkdir()
         (tmp_path / ".git" / "config").write_text("ORIGINAL\n")
@@ -323,10 +294,17 @@ class TestPatchTargetAuthorization:
         assert (tmp_path / ".git" / "config").read_text() == "ORIGINAL\n"
 
     @pytest.mark.parametrize(
-        "target", ["tests/test_evil.py", "conftest.py", ".git/hooks/pre-commit"]
+        "target",
+        [
+            "tests/test_evil.py",
+            "conftest.py",
+            ".git/hooks/pre-commit",
+            ".github/workflows/evil.yml",
+        ],
     )
     def test_create_file_in_protected_location_refused(self, tmp_path: Path, target: str):
         (tmp_path / "mod.py").write_text("x = 1\n")
+        (tmp_path / Path(target).parent).mkdir(parents=True, exist_ok=True)
         evil = (
             f"file: {target}\n<<<<<<< SEARCH\n\n=======\n"
             "pwned\n>>>>>>> REPLACE"

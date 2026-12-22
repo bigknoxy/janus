@@ -6,7 +6,9 @@
 Exit codes for `janus run`:
   0 — success or no-op (patched_verified, read_only, direct_action)
   1 — failed and rolled back (failed_rolled_back)
-  2 — escalated for clarification (escalate)
+  2 — reserved for CLI usage/parameter errors (from Typer/Click)
+  3 — escalated for clarification (escalate)
+  4 — rollback incomplete (rollback_incomplete)
 """
 
 import sys
@@ -31,7 +33,9 @@ console = Console()
 
 EXIT_SUCCESS = 0
 EXIT_ROLLED_BACK = 1
-EXIT_ESCALATE = 2
+EXIT_USAGE_ERROR = 2  # Typer/Click owns this code
+EXIT_ESCALATE = 3
+EXIT_ROLLBACK_INCOMPLETE = 4
 
 
 def _build_s1(settings: JanusSettings) -> DecisionEngineProtocol:
@@ -60,6 +64,7 @@ def _render_report(report: RunReport) -> int:
     status_style = {
         RunStatus.PATCHED_VERIFIED: "green",
         RunStatus.FAILED_ROLLED_BACK: "red",
+        RunStatus.ROLLBACK_INCOMPLETE: "red",
         RunStatus.ESCALATE: "yellow",
         RunStatus.READ_ONLY: "cyan",
         RunStatus.DIRECT_ACTION: "cyan",
@@ -71,16 +76,18 @@ def _render_report(report: RunReport) -> int:
     return _exit_code_for_status(report.status)
 
 
+_EXIT_CODES: dict[RunStatus, int] = {
+    RunStatus.PATCHED_VERIFIED: EXIT_SUCCESS,
+    RunStatus.READ_ONLY: EXIT_SUCCESS,
+    RunStatus.DIRECT_ACTION: EXIT_SUCCESS,
+    RunStatus.FAILED_ROLLED_BACK: EXIT_ROLLED_BACK,
+    RunStatus.ESCALATE: EXIT_ESCALATE,
+    RunStatus.ROLLBACK_INCOMPLETE: EXIT_ROLLBACK_INCOMPLETE,
+}
+
+
 def _exit_code_for_status(status: RunStatus) -> int:
-    if status in {
-        RunStatus.PATCHED_VERIFIED,
-        RunStatus.READ_ONLY,
-        RunStatus.DIRECT_ACTION,
-    }:
-        return EXIT_SUCCESS
-    if status == RunStatus.ESCALATE:
-        return EXIT_ESCALATE
-    return EXIT_ROLLED_BACK
+    return _EXIT_CODES[status]
 
 
 @app.command()
@@ -100,7 +107,8 @@ def run(
 ) -> None:
     """Route a request through the dual-core pipeline.
 
-    Exit codes: 0 success/no-op, 1 failed and rolled back, 2 escalated.
+    Exit codes: 0 success/no-op, 1 failed and rolled back, 2 CLI usage
+    error (Typer/Click), 3 escalated, 4 rollback incomplete.
     """
     if prompt is None:
         prompt = typer.prompt("What should Janus do")

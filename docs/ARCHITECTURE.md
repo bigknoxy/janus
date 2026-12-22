@@ -41,8 +41,11 @@
   as instructions.
 - **Determinism at the seams.** Parsing, matching, triage, rollback — all
   plain code with fuzz coverage (hypothesis), not model calls.
-- **The model is untrusted input.** Patch paths are containment-checked
-  against the repo root before any write.
+- **The model is untrusted input.** Patch targets are containment-checked
+  against the repo root, restricted to collected slices (new files only
+  outside sensitive/verification paths), and refused in sensitive locations
+  (`.git/`, `.venv/`, `.github/`, etc.). Verification inputs are snapshotted
+  before generation and restored if S2 changes them.
 
 ## The /context registry
 
@@ -99,7 +102,9 @@ external claim runs with the calibration deployed.
 |---|---|
 | `0` | success or no-op (`patched_verified`, `read_only`, `direct_action`) |
 | `1` | failed and rolled back (`failed_rolled_back`) |
-| `2` | escalated for clarification (`escalate`) |
+| `2` | CLI usage/parameter error (reserved by Typer/Click) |
+| `3` | escalated for clarification (`escalate`) |
+| `4` | rollback incomplete (`rollback_incomplete`) |
 
 `--s1-backend` has no CLI default: when omitted, settings (and therefore
 `JANUS_S1_BACKEND` / `.env`) choose the backend.

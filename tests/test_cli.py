@@ -65,7 +65,8 @@ class TestCliExitCodes:
             (RunStatus.READ_ONLY, IntentType.EXPLANATION, 0),
             (RunStatus.DIRECT_ACTION, IntentType.DIRECT_ACTION, 0),
             (RunStatus.FAILED_ROLLED_BACK, IntentType.CODE_MODIFICATION, 1),
-            (RunStatus.ESCALATE, IntentType.UNCLEAR_ESCALATE, 2),
+            (RunStatus.ESCALATE, IntentType.UNCLEAR_ESCALATE, 3),
+            (RunStatus.ROLLBACK_INCOMPLETE, IntentType.CODE_MODIFICATION, 4),
         ],
     )
     def test_exit_code_mapping(
@@ -86,3 +87,24 @@ class TestCliExitCodes:
             cli.app, ["run", "fix mod.py", "--root", str(tmp_path)]
         )
         assert result.exit_code == expected, result.output
+
+
+def test_exit_code_table_is_total_over_run_status():
+    assert set(cli._EXIT_CODES) == set(RunStatus)
+
+
+def test_doctor_uses_env_s1_backend(monkeypatch, tmp_path):
+    import httpx
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "stub"}]}
+
+    monkeypatch.setenv("JANUS_S1_BACKEND", "mock")
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _Resp())
+    result = CliRunner().invoke(cli.app, ["doctor", "--root", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "system1 (mock)" in result.output
+    assert "system1 (laya)" not in result.output
