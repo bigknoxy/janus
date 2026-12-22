@@ -20,7 +20,7 @@ working directory). Sensible defaults target a local Ollama-style endpoint.
 | `JANUS_S2_MODEL` | `qwen3-4b` | model name |
 | `JANUS_S2_TEMPERATURE` | `0.0` | determinism by default |
 | `JANUS_S2_MAX_TOKENS` | `2048` | generation cap |
-| `JANUS_S2_TIMEOUT_S` | `480` | per-call timeout |
+| `JANUS_S2_TIMEOUT_S` | `480` | per-call timeout (measured laptop prefill ~155s/12KB prompt, ×3 headroom) |
 | `JANUS_S2_LOG_RAW` | _(empty)_ | path to append raw S2 outputs (falsifier corpus fodder) |
 | `JANUS_S2_LOADAVG_LIMIT` | `0` | if >0, wait for `/proc/loadavg` below this limit before each S2 call (0 = off) |
 | `JANUS_S2_LOADAVG_TIMEOUT` | `600` | max seconds the load governor queues before failing loudly |
@@ -29,6 +29,18 @@ working directory). Sensible defaults target a local Ollama-style endpoint.
 | `JANUS_VERIFY_TARGETED` | `true` | run pytest test files derived from patched files (`false` = run the full `JANUS_VERIFY_COMMAND` suite) |
 | `JANUS_VERIFY_TIMEOUT_S` | `120` | verification timeout |
 | `JANUS_MAX_REPAIR_ATTEMPTS` | `1` | repair-loop attempts (0–3) |
+
+## CLI overrides
+
+The CLI options default to `None` and only override settings when supplied,
+so `JANUS_*` environment variables and `.env` choose the defaults:
+
+- `janus run --s1-backend` and `janus doctor --s1-backend` follow
+  `JANUS_S1_BACKEND` / `JanusSettings` (default `laya`); pass
+  `--s1-backend mock` for offline dev.
+- `janus run`'s `--model`, `--s2-url`, and `--threshold`, and `janus doctor`'s
+  `--s2-url`, override their corresponding `JANUS_S2_*` /
+  `JANUS_CONFIDENCE_THRESHOLD` settings for one run.
 
 ## S1 calibration (the per-box artifact)
 

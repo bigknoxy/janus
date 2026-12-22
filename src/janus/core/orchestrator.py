@@ -700,7 +700,7 @@ class PipelineOrchestrator:
         temperature = candidate_temperature(self._settings.s2_temperature, index)
         fn = self._s2.generate_patch
         try:
-            params = inspect.signature(fn).parameters
+            params = dict(inspect.signature(fn).parameters)
         except (TypeError, ValueError):
             params = {}
         accepts_temperature = "temperature" in params or any(
@@ -810,7 +810,7 @@ class PipelineOrchestrator:
         by_canonical: dict[str, list[PatchBlock]] = {}
         paths_by_canonical: dict[str, Path] = {}
         for patch in patches:
-            target = patch.file_path
+            target: str | None = patch.file_path
             if not target:
                 target = self._disambiguate_target(patch, universe, repo_root)
                 if target is None:

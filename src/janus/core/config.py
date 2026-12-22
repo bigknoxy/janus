@@ -23,8 +23,6 @@ class JanusSettings(BaseSettings):
         default="",
         description="If set, use a laya-serve HTTP backend instead of in-process",
     )
-    s1_device: str = Field(default="cpu", description="cpu | cuda")
-    s1_preload: bool = True
     confidence_threshold: float = Field(
         default=0.85, ge=0.0, le=1.0, description="Below this, escalate to the user"
     )

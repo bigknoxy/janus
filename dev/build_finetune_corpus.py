@@ -19,16 +19,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 
 
-def mode_outcome_to_label(row: dict) -> dict:
-    """A labeled decision for the intent head."""
-    return {
-        "prompt": row.get("_prompt", ""),  # populated when fixture join works
-        "fixture": row["fixture"],
-        "mode": row["mode"],
-        "outcome": row["outcome"],
-    }
-
-
 def main() -> None:
     # Fixture gold labels from corpus
     gold: dict[str, dict] = {}

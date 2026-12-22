@@ -211,11 +211,14 @@ class LayaDecisionEngine:
                         f"laya-serve backend HTTP {code}: {e}"
                     ) from e
             try:
-                return resp.json()  # type: ignore[no-any-return]
+                return resp.json()
             except ValueError as e:
                 raise System1BackendError(
                     f"laya-serve backend returned non-JSON: {e}"
                 ) from e
+        raise System1BackendError(
+            f"laya-serve backend failed after {attempts} attempt(s)"
+        )
 
     def rank_patches(self, instruction: str, candidates: list[str]) -> list[int]:
         """JB-3: noul arbitration over patch candidates; identity when the

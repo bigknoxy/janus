@@ -5,7 +5,9 @@ git clone https://github.com/bigknoxy/janus && cd janus
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest            # unit + property falsifiers + corpus replay + stub e2e
+                  # coverage gate covers every shipped janus module (>=90%)
 ruff check src tests dev
+mypy              # type-check baseline for src/
 ```
 
 ## The corpus contract
