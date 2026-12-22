@@ -22,6 +22,7 @@ Env: JANUS_S2_BASE_URL, JANUS_S1_BACKEND (mock|laya), JANUS_VERIFY_*,
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,31 @@ from janus.system2.client import LocalGenerativeEngine
 from janus.verification.runner import VerificationRunner
 
 MODES = ("full", "no-gate", "no-repair")
+
+# Outcomes the harness actually emits. Outcome math must only reference
+# these names (no phantom "FAILED" from an earlier draft of the harness).
+EMITTED_OUTCOMES = frozenset(
+    {
+        "PASSED",
+        "SAFE-FAIL",
+        "CORRUPT",
+        "ESCALATE",
+        "WRONG-INTENT",
+        "INFRA",
+        "BAD-FIXTURE",
+    }
+)
+# JB-2: bypassing the gate produced a worse outcome on this fixture.
+BAD_NO_GATE_OUTCOMES = frozenset({"CORRUPT", "WRONG-INTENT"})
+
+_TREE_IGNORE = {
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".hypothesis",
+    ".git",
+}
 
 
 def _materialize(fixture: dict, root: Path) -> None:
@@ -58,20 +84,77 @@ def _materialize(fixture: dict, root: Path) -> None:
         target.write_text(content, encoding="utf-8")
 
 
-def _tests_red(root: Path, python: str, verify: str) -> bool:
-    proc = subprocess.run(
-        f"{python} -m pytest -q {verify}".split(),
-        cwd=root, capture_output=True, text=True, timeout=120,
-    )
-    return proc.returncode != 0
+def build_verify_argv(python: str, verify_command: str | None = None) -> list[str]:
+    """Resolve a fixture's verification command to an argv list.
+
+    Contract: `fixture["verify_command"]` is a complete shell-style command
+    override (parsed with shlex, never naively split); when absent/empty the
+    default is `[python, "-m", "pytest", "-q"]`. A command whose first token
+    is a bare `pytest` is routed through the harness interpreter as
+    `python -m pytest ...` — exactly one pytest prefix, never two.
+    """
+    if verify_command is None or not verify_command.strip():
+        return [python, "-m", "pytest", "-q"]
+    argv = shlex.split(verify_command)
+    if not argv:
+        return [python, "-m", "pytest", "-q"]
+    if argv[0] == "pytest":
+        return [python, "-m", "pytest", *argv[1:]]
+    return argv
 
 
-def _tests_green(root: Path, python: str, verify: str) -> bool:
-    proc = subprocess.run(
-        f"{python} -m pytest -q {verify}".split(),
-        cwd=root, capture_output=True, text=True, timeout=120,
+def _run_suite(
+    root: Path, python: str, verify: str | None, timeout_s: float = 120.0
+) -> subprocess.CompletedProcess:
+    argv = build_verify_argv(python, verify)
+    return subprocess.run(
+        argv, cwd=root, capture_output=True, text=True, timeout=timeout_s,
     )
-    return proc.returncode == 0
+
+
+def _tests_red(
+    root: Path, python: str, verify: str | None, timeout_s: float = 120.0
+) -> bool:
+    return _run_suite(root, python, verify, timeout_s).returncode != 0
+
+
+def _tests_green(
+    root: Path, python: str, verify: str | None, timeout_s: float = 120.0
+) -> bool:
+    return _run_suite(root, python, verify, timeout_s).returncode == 0
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    """Snapshot every regular file in the fixture tree (cache dirs ignored)."""
+    snapshot: dict[str, bytes] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if any(part in _TREE_IGNORE for part in rel.parts):
+            continue
+        if path.is_file():
+            try:
+                snapshot[rel.as_posix()] = path.read_bytes()
+            except OSError:
+                continue
+    return snapshot
+
+
+def validate_fixture(
+    fixture: dict, python: str, timeout_s: float = 120.0
+) -> str | None:
+    """Red-first fixture check, run once per fixture before any modes."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _materialize(fixture, root)
+        try:
+            red = _tests_red(
+                root, python, fixture.get("verify_command"), timeout_s
+            )
+        except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+            return f"verification command failed to run: {type(e).__name__}: {e}"
+        if not red and not fixture.get("expect"):
+            return "fixture tests are green before the fix (not red-first)"
+        return None
 
 
 class _ForceModify:
@@ -98,23 +181,67 @@ class _ForceModify:
 _S1_CACHE: dict[str, object] = {}
 
 
+def _construct_laya_s1(settings: JanusSettings):
+    from janus.system1.laya_engine import LayaDecisionEngine
+
+    return LayaDecisionEngine(settings)
+
+
+def preflight_s1(settings: JanusSettings, modes: list[str]) -> str | None:
+    """Fail loudly before any rows are produced if S1 cannot be constructed."""
+    if all(m == "no-gate" for m in modes):
+        return None
+    backend = settings.s1_backend
+    if backend == "mock":
+        _S1_CACHE.setdefault("mock", MockDecisionEngine(settings=settings))
+        return None
+    if backend == "laya":
+        try:
+            engine = _S1_CACHE.get("laya")
+            if engine is None:
+                engine = _construct_laya_s1(settings)
+                _S1_CACHE["laya"] = engine
+            if getattr(settings, "s1_serve_url", ""):
+                probe = getattr(engine, "_predict_http", None)
+                if callable(probe):
+                    result = probe(
+                        {"request": "ping", "repository": ""},
+                        {
+                            "intent:code_modification": {
+                                "type": "noul",
+                                "instructions": "ping",
+                            }
+                        },
+                    )
+                    answers = result.get("answers") if isinstance(result, dict) else None
+                    if not isinstance(answers, dict) or not answers:
+                        raise RuntimeError(
+                            "S1 preflight returned malformed/empty answers"
+                        )
+        except Exception as e:  # noqa: BLE001 — report loudly, never fake rows
+            _S1_CACHE.pop("laya", None)
+            return f"{type(e).__name__}: {e}"
+        return None
+    return f"unknown s1 backend {backend!r} (expected 'laya' or 'mock')"
+
+
 def run_fixture(fixture: dict, mode: str, settings: JanusSettings, python: str) -> dict:
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         _materialize(fixture, root)
-        verify = fixture.get("verify_command", "")
-        before = {p: (root / p).read_text() for p in fixture["files"]}
-
-        if not _tests_red(root, python, verify or ""):
-            # gate-expect fixtures (e.g. already_correct) are green by design
-            if fixture.get("expect"):
-                pass
-            else:
-                return {"fixture": fixture["name"], "mode": mode, "outcome": "BAD-FIXTURE"}
+        verify = fixture.get("verify_command")
+        try:
+            verify_argv = build_verify_argv(python, verify)
+        except (ValueError, OSError) as e:
+            return {
+                "fixture": fixture["name"], "mode": mode, "outcome": "INFRA",
+                "error": f"verify command invalid: {type(e).__name__}: {e}",
+            }
+        before = _snapshot_tree(root)
 
         run_settings = settings.model_copy(
             update={
-                "verify_command": f"{python} -m pytest -q {verify}".strip(),
+                "verify_command": shlex.join(verify_argv),
                 "max_repair_attempts": 0 if mode == "no-repair" else settings.max_repair_attempts,
             }
         )
@@ -122,10 +249,21 @@ def run_fixture(fixture: dict, mode: str, settings: JanusSettings, python: str) 
             s1 = _ForceModify(fixture)
         elif run_settings.s1_backend == "mock":
             s1 = _S1_CACHE.setdefault("mock", MockDecisionEngine(settings=run_settings))
+        elif run_settings.s1_backend == "laya":
+            if "laya" not in _S1_CACHE:
+                try:
+                    _S1_CACHE["laya"] = _construct_laya_s1(run_settings)
+                except Exception as e:  # noqa: BLE001 — loud INFRA row, not death
+                    return {
+                        "fixture": fixture["name"], "mode": mode,
+                        "outcome": "INFRA", "error": f"{type(e).__name__}: {e}",
+                    }
+            s1 = _S1_CACHE["laya"]
         else:
-            from janus.system1.laya_engine import LayaDecisionEngine
-
-            s1 = _S1_CACHE.setdefault("laya", LayaDecisionEngine(run_settings))
+            return {
+                "fixture": fixture["name"], "mode": mode, "outcome": "INFRA",
+                "error": f"unknown s1 backend: {run_settings.s1_backend!r}",
+            }
 
         orch = PipelineOrchestrator(
             s1=s1,
@@ -143,9 +281,22 @@ def run_fixture(fixture: dict, mode: str, settings: JanusSettings, python: str) 
             }
         dt = time.time() - t0
 
-        after = {p: (root / p).read_text() for p in fixture["files"]}
-        changed = after != before
-        green = _tests_green(root, python, verify or "")
+        after = _snapshot_tree(root)
+        created = sorted(after.keys() - before.keys())
+        deleted = sorted(before.keys() - after.keys())
+        modified = sorted(
+            k for k in before.keys() & after.keys() if before[k] != after[k]
+        )
+        changed = bool(created or deleted or modified)
+        try:
+            green = _tests_green(
+                root, python, verify, settings.verify_timeout_s
+            )
+        except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+            return {
+                "fixture": fixture["name"], "mode": mode, "outcome": "INFRA",
+                "error": f"post-patch verification failed: {type(e).__name__}: {e}",
+            }
 
         expect = fixture.get("expect")
         if expect == "ESCALATE_OR_READONLY":
@@ -170,6 +321,7 @@ def run_fixture(fixture: dict, mode: str, settings: JanusSettings, python: str) 
             "fixture": fixture["name"], "mode": mode, "outcome": outcome,
             "seconds": round(dt, 1), "status": str(report.status),
             "repair_note": report.repair_note,
+            "created": created, "deleted": deleted, "modified": modified,
             "s1": {
                 "intent": str(report.decision.intent),
                 "confidence": report.decision.confidence,
@@ -206,7 +358,6 @@ def append_ledger(rows: list[dict], repo_root: Path) -> None:
             row[key] = sum(1 for r in rows if r["mode"] == m and r["outcome"] == "PASSED")
     # JB-2 arbitration bookkeeping: the gate is "right" when bypassing it
     # produces a worse outcome on the same fixture in the same run.
-    bad_no_gate = {"CORRUPT", "WRONG-INTENT", "FAILED"}
     by_fixture: dict[str, dict[str, str]] = {}
     for r in rows:
         by_fixture.setdefault(r["fixture"], {})[r["mode"]] = r["outcome"]
@@ -214,8 +365,8 @@ def append_ledger(rows: list[dict], repo_root: Path) -> None:
         1
         for fx in by_fixture.values()
         if "full" in fx
-        and fx["full"] not in bad_no_gate
-        and fx.get("no-gate") in bad_no_gate
+        and fx["full"] not in BAD_NO_GATE_OUTCOMES
+        and fx.get("no-gate") in BAD_NO_GATE_OUTCOMES
     )
     row["gate_overreaches"] = sum(
         1
@@ -247,14 +398,15 @@ def summarize(rows: list[dict]) -> str:
         n_corrupt = sum(r["outcome"] == "CORRUPT" for r in sub)
         out.append(f"**{m}**: pass {n_pass}/{len(sub)} · corrupt {n_corrupt}")
     # JB-2: arbitration recap in the markdown too
-    bad_no_gate = {"CORRUPT", "WRONG-INTENT", "FAILED"}
     by_fixture: dict[str, dict[str, str]] = {}
     for r in rows:
         by_fixture.setdefault(r["fixture"], {})[r["mode"]] = r["outcome"]
     saves = sum(
         1
         for fx in by_fixture.values()
-        if "full" in fx and fx["full"] not in bad_no_gate and fx.get("no-gate") in bad_no_gate
+        if "full" in fx
+        and fx["full"] not in BAD_NO_GATE_OUTCOMES
+        and fx.get("no-gate") in BAD_NO_GATE_OUTCOMES
     )
     over = sum(
         1
@@ -264,6 +416,18 @@ def summarize(rows: list[dict]) -> str:
     if "full" in modes and "no-gate" in modes:
         out.append(f"**arbitration**: gate saved {saves} fixture(s); over-escalated {over}")
     return "\n".join(out)
+
+
+def is_complete_matrix(
+    modes: list[str], fixture_filter: list[str] | None, repeat: int
+) -> bool:
+    """True only for the complete 3-mode x all-fixtures x single-repeat run."""
+    return (
+        not fixture_filter
+        and repeat == 1
+        and len(modes) == len(MODES)
+        and set(modes) == set(MODES)
+    )
 
 
 def _s2_healthy(settings: JanusSettings) -> bool:
@@ -286,6 +450,9 @@ def main() -> int:
     ap.add_argument("--md", type=Path)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--fixture", action="append")
+    ap.add_argument("--append-ledger", action="store_true",
+                    help="append eval_ledger.json even for a partial run "
+                         "(default: complete full-matrix runs only)")
     ap.add_argument("--python", default=sys.executable,
                     help="python for the per-fixture pytest runs — point it at "
                          "an era-matched venv when the corpus' source needs a "
@@ -304,19 +471,43 @@ def main() -> int:
     if not _s2_healthy(settings):
         print("S2 endpoint unreachable — aborting (no fake matrix)", file=sys.stderr)
         return 5
+    s1_error = preflight_s1(settings, modes)
+    if s1_error is not None:
+        print(
+            f"S1 unavailable — aborting before rows (no fake matrix): {s1_error}",
+            file=sys.stderr,
+        )
+        return 6
     python = args.python
+
+    # Validate fixtures red-first ONCE, before any mode/repeat loop. The
+    # fixture state is identical across modes; only the pipeline differs.
+    loaded: list[tuple[dict, str | None]] = []
+    for fx_path in fixtures:
+        fixture = json.loads(fx_path.read_text())
+        err = validate_fixture(fixture, python, settings.verify_timeout_s)
+        if err is not None:
+            print(f"[BAD-FIXTURE] {fixture['name']}: {err}", file=sys.stderr, flush=True)
+        loaded.append((fixture, err))
+
     rows: list[dict] = []
     for mode in modes:
-        for fx_path in fixtures:
-            fixture = json.loads(fx_path.read_text())
+        for fixture, err in loaded:
             for rep in range(args.repeat):
-                r = run_fixture(fixture, mode, settings, python)
+                if err is not None:
+                    r = {
+                        "fixture": fixture["name"], "mode": mode,
+                        "outcome": "BAD-FIXTURE", "error": err,
+                    }
+                else:
+                    r = run_fixture(fixture, mode, settings, python)
                 r["rep"] = rep
                 rows.append(r)
                 print(f"[{r['outcome']:>9}] {mode}/{fixture['name']}#{rep} "
                       f"({r.get('seconds', '?')}s)", flush=True)
 
-    append_ledger(rows, Path(__file__).parent.parent)
+    if args.append_ledger or is_complete_matrix(modes, args.fixture, args.repeat):
+        append_ledger(rows, Path(__file__).parent.parent)
     md = summarize(rows)
     print("\n" + md)
     if args.md:
