@@ -11,17 +11,25 @@ generative inference.
 """
 
 import contextlib
+import inspect
 import os
 import re
 import shlex
 import stat
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from janus.context.ast_pruner import extract_symbol, mentioned_symbols, symbol_names
+from janus.context.ast_pruner import (
+    extract_symbol,
+    language_for_path,
+    mentioned_symbol_names,
+    symbol_entries,
+    symbol_names,
+)
 from janus.core.config import JanusSettings
 from janus.core.governor import LoadGovernor, LoadSaturatedError
 from janus.core.types import (
@@ -34,7 +42,7 @@ from janus.patcher.engine import PatchApplicationError, apply_all
 from janus.patcher.parser import PatchParseError, parse_patches
 from janus.system1.base import DecisionEngineProtocol
 from janus.system2.base import GenerativeEngineProtocol
-from janus.system2.client import GenerationError
+from janus.system2.client import GenerationError, candidate_temperature
 from janus.system2.prompt_templates import build_user_prompt
 from janus.verification.runner import VerificationRunner
 from janus.verification.triage import triage_failure
@@ -351,7 +359,7 @@ def _whole_slice_fallback(raw: str, slices: dict[str, str]) -> list[PatchBlock]:
         )
     if not body:
         return []
-    lang = "javascript" if rel.endswith((".js", ".mjs", ".ts")) else "python"
+    lang = language_for_path(rel) or "python"
     parts: list[PatchBlock] = []
     names = symbol_names(slices[rel], lang)
     if len(names) > 1:
@@ -603,7 +611,7 @@ class PipelineOrchestrator:
             if tampered:
                 return _tamper_report(failures)
 
-            verification = self._runner.run(repo_root)
+            verification = self._run_verification(repo_root, list(originals))
             if verification.passed:
                 return RunReport(
                     status=RunStatus.PATCHED_VERIFIED,
@@ -626,6 +634,23 @@ class PipelineOrchestrator:
 
     # ------------------------------------------------------------------
 
+    def _run_verification(self, repo_root: str, changed_files: list[str]):
+        """Call the runner with changed files when its signature supports it;
+        older test doubles that accept only cwd keep working unchanged."""
+        run = self._runner.run
+        try:
+            params = inspect.signature(run).parameters
+        except (TypeError, ValueError):
+            return run(repo_root)
+        has_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if "changed_files" in params or has_kwargs:
+            return run(repo_root, changed_files=changed_files)
+        if "patched_files" in params:
+            return run(repo_root, patched_files=changed_files)
+        return run(repo_root)
+
     def _generate_and_rank(
         self, prompt: str, instruction: str
     ) -> tuple[str, dict | None]:
@@ -642,8 +667,20 @@ class PipelineOrchestrator:
         gov.wait()
         gen_multi = getattr(self._s2, "generate_patches", None)
         candidates: list[str]
+        concurrency = max(
+            1, int(getattr(self._settings, "s2_candidate_concurrency", 1))
+        )
         if callable(gen_multi):
             candidates = gen_multi(prompt, n)
+        elif concurrency > 1:
+            # Older engines exposing only generate_patch can still use the
+            # configured slots; order is preserved by future list order.
+            workers = min(concurrency, n)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(self._generate_candidate, prompt, i) for i in range(n)
+                ]
+                candidates = [future.result() for future in futures]
         else:
             candidates = [self._s2.generate_patch(prompt)]
         if len(candidates) <= 1:
@@ -658,6 +695,20 @@ class PipelineOrchestrator:
             "chosen": chosen,
             "order": order,
         }
+
+    def _generate_candidate(self, prompt: str, index: int) -> str:
+        temperature = candidate_temperature(self._settings.s2_temperature, index)
+        fn = self._s2.generate_patch
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_temperature = "temperature" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if accepts_temperature:
+            return fn(prompt, temperature=temperature)  # type: ignore[call-arg]
+        return fn(prompt)
 
     def _collect_slices(
         self, decision: System1Decision, repo_root: str
@@ -674,16 +725,21 @@ class PipelineOrchestrator:
                 raise  # traversal/sensitive must not silently become "no slices"
             except (OSError, UnicodeDecodeError, ValueError):
                 continue
-            lang = (
-                "javascript"
-                if rel.endswith((".js", ".mjs", ".ts"))
-                else "python"
-            )
+            # One parse per file: shared suffix map, names+slices together.
+            lang = language_for_path(rel)
+            if lang is None:
+                continue
+            entries = symbol_entries(source, lang)
+            by_name: dict[str, str] = {}
+            for name, text in entries:
+                by_name.setdefault(name, text)
             symbols = decision.target_symbols
             if not symbols:
                 # Deterministic symbol targeting: prompt mentions a symbol
                 # named verbatim in the file -> slice it (works in mock too).
-                symbols = mentioned_symbols(decision.micro_instruction, source, lang)
+                symbols = mentioned_symbol_names(
+                    decision.micro_instruction, [name for name, _ in entries]
+                )
             if symbols:
                 parts: list[str] = []
                 seen: set[str] = set()
@@ -691,7 +747,7 @@ class PipelineOrchestrator:
                     if symbol in seen:
                         continue
                     seen.add(symbol)
-                    slice_ = extract_symbol(source, symbol, language=lang)
+                    slice_ = by_name.get(symbol)
                     if slice_ is not None:
                         parts.append(slice_)
                 if parts:
@@ -710,11 +766,7 @@ class PipelineOrchestrator:
                 # 2026-10-08: external fixtures point at click's
                 # _termui_impl.py, way over 12K, prompts name no symbol
                 # verbatim → zero slices → ESCALATE.)
-                cands: list[tuple[str, str]] = []
-                for name in symbol_names(source, lang):
-                    slice_ = extract_symbol(source, name, language=lang)
-                    if slice_ is not None:
-                        cands.append((name, slice_))
+                cands = list(entries)
                 if cands:
                     # The S1 decider enforces a 1-2050 token prompt limit
                     # (measured 2026-10-08: 38 questions with code stubs

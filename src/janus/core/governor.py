@@ -57,8 +57,10 @@ class LoadGovernor:
             load = self._read_load()
             if load is None or load < self.limit:
                 return
-            if float(c.time()) >= deadline:  # type: ignore[attr-defined]
+            remaining = deadline - float(c.time())  # type: ignore[attr-defined]
+            if remaining <= 0:
                 raise LoadSaturatedError(
                     f"load {load:.1f} >= {self.limit:.1f} for > {self.timeout_s:.0f}s"
                 )
-            c.sleep(self.poll_s)  # type: ignore[attr-defined]
+            # Never oversleep past the deadline: wake exactly when it expires.
+            c.sleep(min(self.poll_s, remaining))  # type: ignore[attr-defined]

@@ -6,13 +6,28 @@ mock the network. Errors surface as GenerationError — the orchestrator
 decides whether failure is retryable, not the client.
 """
 
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
 
 from janus.core.config import JanusSettings
 from janus.system2.prompt_templates import system_prompt
+
+_LOG_LOCK = threading.Lock()
+_CANDIDATE_TEMPERATURES = (0.0, 0.2, 0.4)
+
+
+def candidate_temperature(base_temperature: float, index: int) -> float:
+    """Single owner for the JB-3 candidate temperature ladder."""
+    temps = (base_temperature, *_CANDIDATE_TEMPERATURES[1:])
+    return temps[min(max(index, 0), len(temps) - 1)]
+
+
+def candidate_temperatures(base_temperature: float, n: int) -> list[float]:
+    return [candidate_temperature(base_temperature, i) for i in range(max(n, 1))]
 
 
 class GenerationError(Exception):
@@ -45,9 +60,22 @@ class LocalGenerativeEngine:
         self._transport = transport or _httpx_transport
 
     def generate_patches(self, prompt: str, n: int = 1) -> list[str]:
-        """JB-3: N candidates at rising temperatures for rank diversity."""
-        temps = [self._settings.s2_temperature, 0.2, 0.4][: max(n, 1)]
-        return [self.generate_patch(prompt, temperature=t) for t in temps]
+        """JB-3: N candidates at rising temperatures for rank diversity.
+
+        Serial by default; optional bounded parallelism via
+        s2_candidate_concurrency while preserving candidate order.
+        """
+        temps = candidate_temperatures(self._settings.s2_temperature, n)
+        workers = min(
+            len(temps), max(1, int(getattr(self._settings, "s2_candidate_concurrency", 1)))
+        )
+        if workers <= 1:
+            return [self.generate_patch(prompt, temperature=t) for t in temps]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(self.generate_patch, prompt, temperature=t) for t in temps
+            ]
+            return [future.result() for future in futures]
 
     def generate_patch(self, prompt: str, temperature: float | None = None) -> str:
         s = self._settings
@@ -76,7 +104,7 @@ def _append_raw_log(path: str, prompt: str, content: str) -> None:
     from pathlib import Path
 
     try:
-        with Path(path).open("a", encoding="utf-8") as fh:
+        with _LOG_LOCK, Path(path).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"prompt": prompt, "raw": content}) + "\n")
     except OSError:
         pass

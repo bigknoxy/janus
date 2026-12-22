@@ -9,15 +9,24 @@ working directory). Sensible defaults target a local Ollama-style endpoint.
 | `JANUS_S1_CHECKPOINT` | `convaiinnovations/laya` | HF checkpoint id |
 | `JANUS_S1_SUBFOLDER` | `typed-decisions` | checkpoint variant (`""` = English root) |
 | `JANUS_S1_SERVE_URL` | _(empty)_ | if set, use `laya-serve` HTTP instead of in-process. **Ollama 0.35+ is a drop-in**: `http://localhost:11434` + `JANUS_S1_SUBFOLDER=tev1:0.8b` — the same `/v1/systemone` schema (noul/choice/score), same decision assembler, zero engine changes. Measured on the laptop: 0.7 s warm per decision vs ~29 s in-process |
-| `JANUS_S1_MARGIN_FLOOR` | `0.04` | top1−top2 probability gap below which S1 escalates |
+| `JANUS_S1_MARGIN_FLOOR` | `0.04` | top1−top2 probability gap below which read-only/direct intents escalate |
+| `JANUS_S1_MODIFY_MARGIN_FLOOR` | `0.04` | same gap floor for code-modification intents (vague-target rule carries safety) |
 | `JANUS_CONFIDENCE_THRESHOLD` | `0.85` | absolute gate for margin-less engines |
+| `JANUS_S1_RANK_CANDIDATES` | `0` | if >1, draw N patch candidates per attempt and let S1 rank them (0–3) |
+| `JANUS_S1_PROMPT_BUDGET_TOKENS` | `2050` | hard prompt-token budget for the S1 decider; exceeding raises `System1PromptBudgetError` |
+| `JANUS_S1_HTTP_MAX_RETRIES` | `2` | bounded retries for transient HTTP S1 failures (0–5) |
+| `JANUS_S1_HTTP_BACKOFF_S` | `0.5` | initial exponential backoff seconds between S1 HTTP retries |
 | `JANUS_S2_BASE_URL` | `http://localhost:8080/v1` | OpenAI-compatible endpoint |
 | `JANUS_S2_MODEL` | `qwen3-4b` | model name |
 | `JANUS_S2_TEMPERATURE` | `0.0` | determinism by default |
 | `JANUS_S2_MAX_TOKENS` | `2048` | generation cap |
-| `JANUS_S2_TIMEOUT_S` | `300` | per-call timeout |
+| `JANUS_S2_TIMEOUT_S` | `480` | per-call timeout |
 | `JANUS_S2_LOG_RAW` | _(empty)_ | path to append raw S2 outputs (falsifier corpus fodder) |
-| `JANUS_VERIFY_COMMAND` | `pytest -q` | the suite that must pass after a patch |
+| `JANUS_S2_LOADAVG_LIMIT` | `0` | if >0, wait for `/proc/loadavg` below this limit before each S2 call (0 = off) |
+| `JANUS_S2_LOADAVG_TIMEOUT` | `600` | max seconds the load governor queues before failing loudly |
+| `JANUS_S2_CANDIDATE_CONCURRENCY` | `1` | max parallel S2 candidate generations (1 = serial default; `true` enables all slots) |
+| `JANUS_VERIFY_COMMAND` | `pytest -q` | base verification command; with default targeted verification, derived pytest files from changed files are appended when no explicit test path is present |
+| `JANUS_VERIFY_TARGETED` | `true` | run pytest test files derived from patched files (`false` = run the full `JANUS_VERIFY_COMMAND` suite) |
 | `JANUS_VERIFY_TIMEOUT_S` | `120` | verification timeout |
 | `JANUS_MAX_REPAIR_ATTEMPTS` | `1` | repair-loop attempts (0–3) |
 

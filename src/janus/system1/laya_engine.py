@@ -8,9 +8,12 @@ the `laya` package are only touched when this engine is actually constructed
 
 import json
 import math
+import re
+import time
 from pathlib import Path
 from typing import Any
 
+from janus.context.ast_pruner import definition_names
 from janus.core.config import JanusSettings
 from janus.core.types import IntentType, System1Decision
 from janus.system1.base import enforce_confidence_gate
@@ -24,6 +27,43 @@ _CALIBRATION_CANDIDATES = (
     Path("dev/calibration.json"),                            # run from the repo root
     Path(__file__).parents[3] / "dev" / "calibration.json",  # repo checkout, any CWD
 )
+
+
+class System1BackendError(RuntimeError):
+    """System 1 backend failed after bounded retries or returned a bad reply."""
+
+
+class System1PromptBudgetError(System1BackendError):
+    """The S1 prompt exceeds the decider's hard token/context budget."""
+
+
+# Backwards/forwards-friendly aliases for callers that prefer S1 naming.
+S1BackendError = System1BackendError
+S1PromptBudgetError = System1PromptBudgetError
+System1HTTPError = System1BackendError
+PromptBudgetError = System1PromptBudgetError
+
+# path -> (mtime_ns, size, fitted_temperature_or_None)
+_CALIBRATION_CACHE: dict[str, tuple[int, int, float | None]] = {}
+
+
+def _calibration_temperature(path: Path) -> float | None:
+    """Read fitted T with a path+mtime/size cache (edits invalidate)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path.resolve())
+    cached = _CALIBRATION_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    t: float | None
+    try:
+        t = float(json.loads(path.read_text())["fitted_temperature"])
+    except (OSError, ValueError, KeyError, TypeError):
+        t = None
+    _CALIBRATION_CACHE[key] = (st.st_mtime_ns, st.st_size, t)
+    return t
 
 
 def _apply_calibration(
@@ -40,11 +80,9 @@ def _apply_calibration(
     T==1 → scores unchanged. Per-box artifact: present only where fitted.
     """
     for path in candidates:
-        try:
-            t = float(json.loads(path.read_text())["fitted_temperature"])
+        t = _calibration_temperature(path)
+        if t is not None:
             break
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
     else:
         return scores
     if not scores or t <= 0 or t == 1.0:
@@ -83,19 +121,101 @@ class LayaDecisionEngine:
 
     def _predict_http(self, state: dict, questions: dict) -> dict[str, Any]:
         """laya-serve backend (Jev-compatible /v1/systemone). Same schema,
-        same decision assembler — the protocol seam is real."""
+        same decision assembler — the protocol seam is real.
+
+        Transient failures retry with bounded exponential backoff. Oversized
+        or server-rejected prompts (400/413) raise a clear typed error.
+        """
         import httpx
 
         url = f"{self._settings.s1_serve_url.rstrip('/')}/v1/systemone"
         body: dict[str, Any] = {"state": state, "questions": questions}
         if self._settings.s1_subfolder:
             body["model"] = self._settings.s1_subfolder
-        try:
-            resp = httpx.post(url, json=body, timeout=180.0)
-            resp.raise_for_status()
-            return resp.json()  # type: ignore[no-any-return]
-        except (httpx.HTTPError, ValueError) as e:
-            raise RuntimeError(f"laya-serve backend error: {e}") from e
+
+        budget = int(getattr(self._settings, "s1_prompt_budget_tokens", 2050))
+        estimated = _estimate_prompt_tokens(body)
+        if estimated > budget:
+            raise System1PromptBudgetError(
+                f"S1 prompt budget exceeded: estimated {estimated} tokens > {budget}"
+            )
+
+        max_retries = max(0, int(getattr(self._settings, "s1_http_max_retries", 2)))
+        backoff = max(0.0, float(getattr(self._settings, "s1_http_backoff_s", 0.5)))
+        attempts = max_retries + 1
+
+        for attempt in range(attempts):
+            try:
+                resp = httpx.post(url, json=body, timeout=180.0)
+            except httpx.HTTPStatusError as e:
+                code = getattr(getattr(e, "response", None), "status_code", None)
+                if code in (400, 413):
+                    detail = _response_text(getattr(e, "response", None))
+                    raise System1PromptBudgetError(
+                        f"S1 prompt rejected / budget exceeded (HTTP {code}): "
+                        f"{detail[:300]}"
+                    ) from e
+                if (
+                    code is None
+                    or code in (408, 425, 429)
+                    or code >= 500
+                ) and attempt + 1 < attempts:
+                    _retry_sleep(backoff, attempt)
+                    continue
+                raise System1BackendError(
+                    f"laya-serve backend HTTP error after {attempts} attempt(s): {e}"
+                ) from e
+            except httpx.HTTPError as e:
+                if attempt + 1 < attempts:
+                    _retry_sleep(backoff, attempt)
+                    continue
+                raise System1BackendError(
+                    f"laya-serve backend error after {attempts} attempt(s): {e}"
+                ) from e
+
+            status = getattr(resp, "status_code", 200)
+            if not isinstance(status, int):
+                status = 200
+            if status in (408, 425, 429) or status >= 500:
+                detail = _response_text(resp)
+                if attempt + 1 < attempts:
+                    _retry_sleep(backoff, attempt)
+                    continue
+                raise System1BackendError(
+                    f"laya-serve backend HTTP {status} after {attempts} attempt(s): "
+                    f"{detail[:200]}"
+                )
+            if status in (400, 413):
+                detail = _response_text(resp)
+                raise System1PromptBudgetError(
+                    f"S1 prompt rejected / budget exceeded (HTTP {status}): "
+                    f"{detail[:300]}"
+                )
+            if status >= 400:
+                detail = _response_text(resp)
+                raise System1BackendError(
+                    f"laya-serve backend HTTP {status}: {detail[:300]}"
+                )
+            raise_for_status = getattr(resp, "raise_for_status", None)
+            if callable(raise_for_status):
+                try:
+                    raise_for_status()
+                except httpx.HTTPStatusError as e:
+                    code = getattr(getattr(e, "response", None), "status_code", status)
+                    if code in (400, 413):
+                        raise System1PromptBudgetError(
+                            f"S1 prompt rejected / budget exceeded (HTTP {code}): "
+                            f"{_response_text(getattr(e, 'response', resp))[:300]}"
+                        ) from e
+                    raise System1BackendError(
+                        f"laya-serve backend HTTP {code}: {e}"
+                    ) from e
+            try:
+                return resp.json()  # type: ignore[no-any-return]
+            except ValueError as e:
+                raise System1BackendError(
+                    f"laya-serve backend returned non-JSON: {e}"
+                ) from e
 
     def rank_patches(self, instruction: str, candidates: list[str]) -> list[int]:
         """JB-3: noul arbitration over patch candidates; identity when the
@@ -104,6 +224,7 @@ class LayaDecisionEngine:
 
         questions = rank_questions(candidates)
         state = {"request": instruction, "repository": ""}
+        self._check_prompt_budget(state, questions)
         if self._agent is not None:
             result: dict[str, Any] = self._agent.predict(state, questions)
         else:
@@ -114,6 +235,15 @@ class LayaDecisionEngine:
             for i in range(len(candidates))
         ]
         return rank_by_scores(scores)
+
+    def _check_prompt_budget(self, state: dict, questions: dict) -> None:
+        budget = int(getattr(self._settings, "s1_prompt_budget_tokens", 2050))
+        body = {"state": state, "questions": questions}
+        estimated = _estimate_prompt_tokens(body)
+        if estimated > budget:
+            raise System1PromptBudgetError(
+                f"S1 prompt budget exceeded: estimated {estimated} tokens > {budget}"
+            )
 
     def evaluate(self, user_prompt: str, repo_summary: str) -> System1Decision:
         state = {"request": user_prompt, "repository": repo_summary}
@@ -129,17 +259,25 @@ class LayaDecisionEngine:
         # probe 2026-09-24: relevance nouls saturate near 0.5 for all
         # files — noise, not signal.)
         prompt_norm = " ".join(user_prompt.split())
-        pinned = [
-            p
-            for p in candidates
-            if p in prompt_norm or ("/" in p and p.split("/")[-1] in prompt_norm)
-        ]
+        pinned = [p for p in candidates if _path_pinned(p, prompt_norm)]
         if not pinned:
             for path in candidates:
                 questions[f"file:{path}"] = file_relevance_question(
                     path, candidates[path]
                 )
+        # Keep optional file-relevance questions inside the prompt budget;
+        # intent questions are never dropped.
+        budget = int(getattr(self._settings, "s1_prompt_budget_tokens", 2050))
+        while (
+            _estimate_prompt_tokens({"state": state, "questions": questions})
+            > budget
+        ):
+            file_keys = [key for key in questions if key.startswith("file:")]
+            if not file_keys:
+                break
+            questions.pop(file_keys[-1])
 
+        self._check_prompt_budget(state, questions)
         if self._agent is not None:
             result: dict[str, Any] = self._agent.predict(state, questions)
         else:
@@ -214,19 +352,38 @@ class LayaDecisionEngine:
         )
 
 
-_SYMBOL_DEF = None
+def _line_defined_symbols(line: str) -> list[str]:
+    """Symbol names declared on a repo_map line (Python or JavaScript)."""
+    return definition_names(line)
+
+
+def _path_pinned(path: str, prompt_norm: str) -> bool:
+    """Path/basename match at token/path boundaries (no substring pins)."""
+
+    def _contains(token: str) -> bool:
+        token = token.removeprefix("./")
+        return (
+            re.search(
+                rf"(?<![\w/.-])(?:\./)?{re.escape(token)}(?![\w/-]|\.\w)",
+                prompt_norm,
+            )
+            is not None
+        )
+
+    if _contains(path):
+        return True
+    return "/" in path and _contains(path.rsplit("/", 1)[-1])
 
 
 def _mentioned_repo_symbols(prompt: str, repo_summary: str) -> list[str]:
     """Symbols defined in the repo map that are named verbatim in the
     prompt (word-boundary). The deterministic second anchor besides paths."""
-    import re
-
     pinned: list[str] = []
     for line in repo_summary.splitlines():
-        for m in re.finditer(r"\b(?:def|class|function)\s+([A-Za-z_]\w*)", line):
-            name = m.group(1)
-            if len(name) >= 3 and re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", prompt):
+        for name in _line_defined_symbols(line):
+            if len(name) >= 3 and re.search(
+                rf"(?<![\w]){re.escape(name)}(?![\w])", prompt
+            ):
                 pinned.append(name)
     return pinned
 
@@ -234,14 +391,12 @@ def _mentioned_repo_symbols(prompt: str, repo_summary: str) -> list[str]:
 def _files_for_symbols(symbols: list[str], repo_summary: str) -> list[str]:
     """Files whose repo_map line declares one of the pinned symbols."""
     files: list[str] = []
+    wanted = set(symbols)
     for line in repo_summary.splitlines():
         token = line.strip().split(" ", 1)[0]
         if "/" not in token and "." not in token:
             continue  # signature lines (def/class heads) are not files
-        if any(
-            f"def {s}(" in line or f"class {s}" in line or f"function {s}" in line
-            for s in symbols
-        ):
+        if any(name in wanted for name in _line_defined_symbols(line)):
             files.append(token)
     return files
 
@@ -257,3 +412,28 @@ def _candidate_files(repo_summary: str) -> dict[str, str]:
     return dict(list(paths.items())[:64])  # question budget guard
 
 
+
+
+def _estimate_prompt_tokens(payload: dict[str, Any]) -> int:
+    """Deterministic conservative char/4 token estimate for the S1 payload."""
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return max(1, (len(raw) + 3) // 4)
+
+
+def _response_text(resp: Any) -> str:
+    try:
+        text = getattr(resp, "text", "")
+        if isinstance(text, str):
+            return text
+    except Exception:  # pragma: no cover - defensive for fake transports
+        pass
+    try:
+        return json.dumps(resp.json())
+    except Exception:
+        return ""
+
+
+def _retry_sleep(backoff: float, attempt: int) -> None:
+    delay = backoff * (2**attempt)
+    if delay > 0:
+        time.sleep(delay)

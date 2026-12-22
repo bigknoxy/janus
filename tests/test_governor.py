@@ -94,3 +94,12 @@ def test_orchestrator_governor_saturates_cleanly(tmp_path):
     assert rep.status == RS.FAILED_ROLLED_BACK
     assert "load-saturated" in rep.message
     assert (tmp_path / "mod.py").read_text() == "def add(a,b):\n    return a-b\n"
+
+
+def test_governor_never_sleeps_past_deadline():
+    clock = _FakeClock()
+    gov = LoadGovernor(limit=4.0, read_load=lambda: 9.0, timeout_s=15.0, poll_s=10.0)
+    with pytest.raises(LoadSaturatedError):
+        gov.wait(clock=clock)
+    assert clock.sleeps == [10.0, 5.0]
+    assert clock.now == 15.0
