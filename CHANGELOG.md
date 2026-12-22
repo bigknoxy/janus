@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.13.1](https://github.com/bigknoxy/janus/compare/v0.13.0...v0.13.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump certifi to 2026.10.18 ([#93](https://github.com/bigknoxy/janus/issues/93)) ([cc4f0c6](https://github.com/bigknoxy/janus/commit/cc4f0c623ae93bacb9482d8bd2e2896a59927bc7))
+* **dev:** harden eval harness, ledger policy, and infra scripts ([#102](https://github.com/bigknoxy/janus/issues/102) [#103](https://github.com/bigknoxy/janus/issues/103) [#112](https://github.com/bigknoxy/janus/issues/112) [#113](https://github.com/bigknoxy/janus/issues/113)) ([#119](https://github.com/bigknoxy/janus/issues/119)) ([51c7687](https://github.com/bigknoxy/janus/commit/51c76877b4ac4a533a50a6d7ab40ca1371536420))
+* harden S2 target writes, repair resets, and CLI outcomes ([#117](https://github.com/bigknoxy/janus/issues/117)) ([bea04b4](https://github.com/bigknoxy/janus/commit/bea04b436a4ffdf60ab7c7e285183c0c64c9d565))
+* JS targeting, S1 resilience, and performance bounds ([#100](https://github.com/bigknoxy/janus/issues/100) [#105](https://github.com/bigknoxy/janus/issues/105) [#106](https://github.com/bigknoxy/janus/issues/106) [#109](https://github.com/bigknoxy/janus/issues/109) [#110](https://github.com/bigknoxy/janus/issues/110) [#111](https://github.com/bigknoxy/janus/issues/111)) ([#118](https://github.com/bigknoxy/janus/issues/118)) ([1393375](https://github.com/bigknoxy/janus/commit/1393375aa88ec001a8eccf1d04b3c9d4b17570ba))
+* normalized delete patches remove the matched span cleanly ([#101](https://github.com/bigknoxy/janus/issues/101)) ([#121](https://github.com/bigknoxy/janus/issues/121)) ([f6ac7ec](https://github.com/bigknoxy/janus/commit/f6ac7ecaf6e004212308f5e13325d5fa61cd16c6))
+
+
+### Documentation
+
+* vibrant dot-matrix Janus hero artwork ([#96](https://github.com/bigknoxy/janus/issues/96)) ([8f47755](https://github.com/bigknoxy/janus/commit/8f477553ebc86a1c096e13b71a6571a31773013b))
+
 ## [0.13.0](https://github.com/bigknoxy/janus/compare/v0.12.0...v0.13.0) (2026-10-22)
 
 
