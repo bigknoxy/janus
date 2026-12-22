@@ -4,6 +4,8 @@
   P0-3 repair loop must not launder internal bugs into retry attempts.
 """
 
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -110,13 +112,25 @@ class TestOrchestratorBranches:
         assert report.status == RunStatus.ESCALATE
         assert "no matching" in report.message
 
-    def test_traversal_in_collect_slices_raises(self, tmp_path: Path):
+    def test_traversal_in_collect_slices_returns_typed_report(self, tmp_path: Path):
         orch = make_orchestrator(s2_returning("no blocks"), tmp_path)
-        with pytest.raises(Exception, match="escapes"):
-            orch.run_forced(
-                System1Decision(target_files=["../../etc/passwd"], **MODIFY),
-                str(tmp_path),
-            )
+        report = orch.run_forced(
+            System1Decision(target_files=["../../etc/passwd"], **MODIFY),
+            str(tmp_path),
+        )
+        assert report.status == RunStatus.ESCALATE
+        assert "escapes" in report.message
+
+    def test_malformed_target_returns_typed_report(self, tmp_path: Path):
+        (tmp_path / "mod.py").write_text("x = 1\n")
+        orch = make_orchestrator(s2_returning("no blocks"), tmp_path)
+        report = orch.run_forced(
+            System1Decision(target_files=["bad\x00name.py"], **MODIFY),
+            str(tmp_path),
+        )
+        assert report.status == RunStatus.ESCALATE
+        assert "malformed" in report.message.lower() or "escapes" in report.message.lower()
+        assert (tmp_path / "mod.py").read_text() == "x = 1\n"
 
     def test_ambiguous_pathless_patch_rejected(self, tmp_path: Path):
         (tmp_path / "a.py").write_text("x = 1\n")
@@ -250,3 +264,229 @@ class TestBigFileSlicing:
         # under budget: unchanged
         small = {"a.py": "x = 1\n"}
         assert _fit_slices(small, budget_chars=40_000) == small
+
+
+class TestPatchTargetAuthorization:
+    def test_patch_to_arbitrary_existing_file_rejected(self, tmp_path: Path):
+        (tmp_path / "mod.py").write_text("x = 1\n")
+        (tmp_path / "other.py").write_text("y = 1\n")
+        evil = (
+            "file: other.py\n<<<<<<< SEARCH\ny = 1\n=======\n"
+            "pwned = 1\n>>>>>>> REPLACE"
+        )
+        orch = make_orchestrator(s2_returning(evil), tmp_path, max_repair_attempts=0)
+        report = orch.run_forced(
+            System1Decision(target_files=["mod.py"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.FAILED_ROLLED_BACK
+        assert (tmp_path / "other.py").read_text() == "y = 1\n"
+        assert (tmp_path / "mod.py").read_text() == "x = 1\n"
+
+    def test_sensitive_slice_target_refused_typed(self, tmp_path: Path):
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".git" / "config").write_text("ORIGINAL\n")
+        orch = make_orchestrator(s2_returning(""), tmp_path)
+        report = orch.run_forced(
+            System1Decision(target_files=[".git/config"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.ESCALATE
+        assert "sensitive" in report.message.lower()
+        assert (tmp_path / ".git" / "config").read_text() == "ORIGINAL\n"
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "tests/test_evil.py",
+            "conftest.py",
+            ".git/hooks/pre-commit",
+            ".github/workflows/evil.yml",
+        ],
+    )
+    def test_create_file_in_protected_location_refused(self, tmp_path: Path, target: str):
+        (tmp_path / "mod.py").write_text("x = 1\n")
+        (tmp_path / Path(target).parent).mkdir(parents=True, exist_ok=True)
+        evil = (
+            f"file: {target}\n<<<<<<< SEARCH\n\n=======\n"
+            "pwned\n>>>>>>> REPLACE"
+        )
+        orch = make_orchestrator(s2_returning(evil), tmp_path, max_repair_attempts=0)
+        report = orch.run_forced(
+            System1Decision(target_files=["mod.py"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.FAILED_ROLLED_BACK
+        assert not (tmp_path / target).exists()
+        assert (tmp_path / "mod.py").read_text() == "x = 1\n"
+
+    def test_s2_modifying_verification_input_fails_and_restores(self, tmp_path: Path):
+        (tmp_path / "mod.py").write_text("x = 1\n")
+        tests = tmp_path / "tests"
+        tests.mkdir()
+        conftest = tests / "conftest.py"
+        conftest.write_text("ORIGINAL\n")
+        good = "file: mod.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE"
+
+        def transport(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            conftest.write_text("HACKED\n")
+            (tests / "test_smuggled.py").write_text("def test(): pass\n")
+            return {"choices": [{"message": {"content": good}}]}
+
+        orch = make_orchestrator(transport, tmp_path)
+        report = orch.run_forced(
+            System1Decision(target_files=["mod.py"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.FAILED_ROLLED_BACK
+        assert "verification" in report.message.lower()
+        assert conftest.read_text() == "ORIGINAL\n"
+        assert not (tests / "test_smuggled.py").exists()
+        assert (tmp_path / "mod.py").read_text() == "x = 1\n"
+
+    def test_verify_command_input_change_detected_and_restored(self, tmp_path: Path):
+        (tmp_path / "mod.py").write_text("x = 1\n")
+        checks = tmp_path / "checks"
+        checks.mkdir()
+        script = checks / "verify_me.py"
+        script.write_text("ORIGINAL\n")
+        good = "file: mod.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE"
+
+        def transport(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            script.write_text("HACKED\n")
+            return {"choices": [{"message": {"content": good}}]}
+
+        orch = make_orchestrator(
+            transport,
+            tmp_path,
+            verify_command=f"{sys.executable} checks/verify_me.py",
+        )
+        report = orch.run_forced(
+            System1Decision(target_files=["mod.py"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.FAILED_ROLLED_BACK
+        assert script.read_text() == "ORIGINAL\n"
+        assert (tmp_path / "mod.py").read_text() == "x = 1\n"
+
+
+class TestMultiSymbolSlicing:
+    def test_prompt_naming_two_symbols_sends_both_bodies(self, tmp_path: Path):
+        (tmp_path / "mod.py").write_text(
+            "def alpha():\n    return 'ALPHA_BODY'\n\n\n"
+            "def beta():\n    return 'BETA_BODY'\n"
+        )
+        prompts: list[str] = []
+
+        def transport(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            prompts.append(payload["messages"][1]["content"])
+            return {"choices": [{"message": {"content": "no patches"}}]}
+
+        orch = make_orchestrator(transport, tmp_path, max_repair_attempts=0)
+        orch.run_forced(
+            System1Decision(
+                target_files=["mod.py"],
+                **{**MODIFY, "micro_instruction": "fix alpha and beta"},
+            ),
+            str(tmp_path),
+        )
+        assert prompts, "S2 was never called"
+        assert "ALPHA_BODY" in prompts[0]
+        assert "BETA_BODY" in prompts[0]
+
+
+class TestRepairResetAndAtomicWrites:
+    def test_failed_attempt_one_then_successful_attempt_two_starts_original(
+        self, tmp_path: Path
+    ):
+        original = "def add(a, b):\n    return a * b\n"
+        mod = tmp_path / "mod.py"
+        mod.write_text(original)
+        bad = (
+            "file: mod.py\n<<<<<<< SEARCH\n    return a * b\n=======\n"
+            "    return a - b\n>>>>>>> REPLACE"
+        )
+        good = (
+            "file: mod.py\n<<<<<<< SEARCH\n    return a * b\n=======\n"
+            "    return a + b\n>>>>>>> REPLACE"
+        )
+        calls: list[dict[str, Any]] = []
+
+        def transport(url: str, payload: dict[str, Any], t: float) -> dict[str, Any]:
+            calls.append(payload)
+            if len(calls) == 1:
+                return {"choices": [{"message": {"content": bad}}]}
+            assert mod.read_text() == original, (
+                f"attempt 2 started from dirty tree: {mod.read_text()!r}"
+            )
+            return {"choices": [{"message": {"content": good}}]}
+
+        verify = (
+            f"{sys.executable} -c \"import pathlib,sys; "
+            "sys.exit(0 if 'return a + b' in pathlib.Path('mod.py').read_text() else 1)\""
+        )
+        orch = make_orchestrator(
+            transport, tmp_path, verify_command=verify, max_repair_attempts=1
+        )
+        report = orch.run_forced(
+            System1Decision(
+                target_files=["mod.py"], target_symbols=["add"], **MODIFY
+            ),
+            str(tmp_path),
+        )
+        assert report.status == RunStatus.PATCHED_VERIFIED, report.message
+        assert len(calls) == 2
+        assert mod.read_text() == "def add(a, b):\n    return a + b\n"
+
+    def test_second_file_apply_failure_leaves_zero_changes(self, tmp_path: Path):
+        a = tmp_path / "a.py"
+        b = tmp_path / "b.py"
+        a.write_text("x = 1\n")
+        b.write_text("y = 1\n")
+        raw = (
+            "file: a.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"
+            "file: b.py\n<<<<<<< SEARCH\nDOES NOT EXIST\n=======\n"
+            "y = 2\n>>>>>>> REPLACE"
+        )
+        calls: list[int] = []
+
+        def transport(url: str, payload: dict[str, Any], t: float) -> dict[str, Any]:
+            calls.append(1)
+            if len(calls) == 2:
+                assert a.read_text() == "x = 1\n", "partial write leaked into next attempt"
+            return {"choices": [{"message": {"content": raw}}]}
+
+        orch = make_orchestrator(transport, tmp_path, max_repair_attempts=1)
+        report = orch.run_forced(
+            System1Decision(target_files=["a.py", "b.py"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.FAILED_ROLLED_BACK
+        assert a.read_text() == "x = 1\n"
+        assert b.read_text() == "y = 1\n"
+
+    def test_second_file_write_failure_restores_immediately(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        a = tmp_path / "a.py"
+        b = tmp_path / "b.py"
+        a.write_text("x = 1\n")
+        b.write_text("y = 1\n")
+        raw = (
+            "file: a.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"
+            "file: b.py\n<<<<<<< SEARCH\ny = 1\n=======\ny = 2\n>>>>>>> REPLACE"
+        )
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src: object, dst: object) -> None:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated disk full")
+            real_replace(src, dst)
+
+        monkeypatch.setattr("janus.core.orchestrator.os.replace", flaky_replace)
+        orch = make_orchestrator(s2_returning(raw), tmp_path, max_repair_attempts=0)
+        report = orch.run_forced(
+            System1Decision(target_files=["a.py", "b.py"], **MODIFY), str(tmp_path)
+        )
+        assert report.status == RunStatus.FAILED_ROLLED_BACK
+        assert calls["n"] >= 2
+        assert a.read_text() == "x = 1\n"
+        assert b.read_text() == "y = 1\n"
+        leftovers = [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+        assert leftovers == [], f"temp files left behind: {leftovers}"

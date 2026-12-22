@@ -2,6 +2,14 @@
 
   janus "fix calculate_tax in calc.py" --root .
   janus doctor --root .
+
+Exit codes for `janus run`:
+  0 — success or no-op (patched_verified, read_only, direct_action)
+  1 — failed and rolled back (failed_rolled_back)
+  2 — reserved for CLI usage/parameter errors (from Typer/Click)
+  3 — escalated for clarification (escalate)
+  4 — rollback incomplete (rollback_incomplete)
+  5 — internal error (uncaught crash, traceback printed)
 """
 
 import sys
@@ -23,6 +31,12 @@ from janus.system2.client import LocalGenerativeEngine
 
 app = typer.Typer(add_completion=False, no_args_is_help=False)
 console = Console()
+
+EXIT_SUCCESS = 0
+EXIT_ROLLED_BACK = 1
+EXIT_ESCALATE = 3
+EXIT_ROLLBACK_INCOMPLETE = 4
+EXIT_INTERNAL_ERROR = 5
 
 
 def _build_s1(settings: JanusSettings) -> DecisionEngineProtocol:
@@ -51,6 +65,7 @@ def _render_report(report: RunReport) -> int:
     status_style = {
         RunStatus.PATCHED_VERIFIED: "green",
         RunStatus.FAILED_ROLLED_BACK: "red",
+        RunStatus.ROLLBACK_INCOMPLETE: "red",
         RunStatus.ESCALATE: "yellow",
         RunStatus.READ_ONLY: "cyan",
         RunStatus.DIRECT_ACTION: "cyan",
@@ -59,14 +74,31 @@ def _render_report(report: RunReport) -> int:
     if report.verification is not None:
         body += f"\nverify: exit {report.verification.exit_code}"
     console.print(Panel(body, title=f"⚡ {report.status}", border_style=status_style))
-    return 0 if report.status == RunStatus.PATCHED_VERIFIED else 1
+    return _exit_code_for_status(report.status)
+
+
+_EXIT_CODES: dict[RunStatus, int] = {
+    RunStatus.PATCHED_VERIFIED: EXIT_SUCCESS,
+    RunStatus.READ_ONLY: EXIT_SUCCESS,
+    RunStatus.DIRECT_ACTION: EXIT_SUCCESS,
+    RunStatus.FAILED_ROLLED_BACK: EXIT_ROLLED_BACK,
+    RunStatus.ESCALATE: EXIT_ESCALATE,
+    RunStatus.ROLLBACK_INCOMPLETE: EXIT_ROLLBACK_INCOMPLETE,
+}
+
+
+def _exit_code_for_status(status: RunStatus) -> int:
+    return _EXIT_CODES[status]
 
 
 @app.command()
 def run(
     prompt: Annotated[str | None, typer.Argument(help="The request for Janus")] = None,
     root: Annotated[str, typer.Option(help="Repo root to operate on")] = ".",
-    s1_backend: Annotated[str, typer.Option(help="laya | mock")] = "mock",
+    s1_backend: Annotated[
+        str | None,
+        typer.Option(help="laya | mock (default: JANUS_S1_BACKEND / laya)"),
+    ] = None,
     model: Annotated[str | None, typer.Option(help="Override the S2 model")] = None,
     s2_url: Annotated[str | None, typer.Option(help="Override the S2 base URL")] = None,
     threshold: Annotated[
@@ -74,53 +106,74 @@ def run(
     ] = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip escalation prompts")] = False,
 ) -> None:
-    """Route a request through the dual-core pipeline."""
-    if prompt is None:
-        prompt = typer.prompt("What should Janus do")
+    """Route a request through the dual-core pipeline.
 
-    overrides: dict[str, object] = {"s1_backend": s1_backend}
-    if model:
-        overrides["s2_model"] = model
-    if s2_url:
-        overrides["s2_base_url"] = s2_url
-    if threshold is not None:
-        overrides["confidence_threshold"] = threshold
-    settings = JanusSettings(**overrides)  # type: ignore[arg-type]
+    Exit codes: 0 success/no-op, 1 failed and rolled back, 2 CLI usage
+    error (Typer/Click), 3 escalated, 4 rollback incomplete, 5 internal error.
+    """
+    try:
+        if prompt is None:
+            prompt = typer.prompt("What should Janus do")
 
-    root_path = str(Path(root).resolve())
-    summary = repo_map(root_path)
+        overrides: dict[str, object] = {}
+        if s1_backend is not None:
+            overrides["s1_backend"] = s1_backend
+        if model:
+            overrides["s2_model"] = model
+        if s2_url:
+            overrides["s2_base_url"] = s2_url
+        if threshold is not None:
+            overrides["confidence_threshold"] = threshold
+        settings = JanusSettings(**overrides)  # type: ignore[arg-type]
 
-    orchestrator = PipelineOrchestrator(
-        s1=_build_s1(settings),
-        s2=LocalGenerativeEngine(settings),
-        settings=settings,
-    )
-    report = orchestrator.run(prompt, root_path, summary)
+        root_path = str(Path(root).resolve())
+        summary = repo_map(root_path)
 
-    if (
-        report.status == RunStatus.ESCALATE
-        and not yes
-        and sys.stdin.isatty()
-        and typer.confirm(f"{report.message}\nProceed anyway with a best-effort attempt?")
-    ):
-        # Best-effort: strip the modulation gate by forcing the intent and
-        # re-running; S2 still gets nothing unless S1 meant modification.
-        forced = report.decision.model_copy(
-            update={"intent": IntentType.CODE_MODIFICATION, "requires_s2": True}
+        orchestrator = PipelineOrchestrator(
+            s1=_build_s1(settings),
+            s2=LocalGenerativeEngine(settings),
+            settings=settings,
         )
-        report = orchestrator.run_forced(forced, root_path)
+        report = orchestrator.run(prompt, root_path, summary)
 
-    raise typer.Exit(code=_render_report(report))
+        if (
+            report.status == RunStatus.ESCALATE
+            and not yes
+            and sys.stdin.isatty()
+            and typer.confirm(f"{report.message}\nProceed anyway with a best-effort attempt?")
+        ):
+            # Best-effort: strip the modulation gate by forcing the intent and
+            # re-running; S2 still gets nothing unless S1 meant modification.
+            forced = report.decision.model_copy(
+                update={"intent": IntentType.CODE_MODIFICATION, "requires_s2": True}
+            )
+            report = orchestrator.run_forced(forced, root_path)
+        exit_code = _render_report(report)
+    except typer.Abort:
+        raise
+    except Exception:
+        # Internal bugs stay loud (traceback on stderr) but must not share the
+        # clean-rollback exit code with a typed FAILED_ROLLED_BACK report.
+        console.print_exception()
+        raise typer.Exit(code=EXIT_INTERNAL_ERROR) from None
+
+    raise typer.Exit(code=exit_code)
 
 
 @app.command()
 def doctor(
     root: Annotated[str, typer.Option()] = ".",
-    s1_backend: Annotated[str, typer.Option(help="laya | mock")] = "laya",
+    s1_backend: Annotated[
+        str | None,
+        typer.Option(help="laya | mock (default: JANUS_S1_BACKEND / laya)"),
+    ] = None,
     s2_url: Annotated[str | None, typer.Option()] = None,
 ) -> None:
     """Check the moving parts: Laya install, S2 endpoint, repo map."""
-    settings = JanusSettings(s1_backend=s1_backend)
+    overrides: dict[str, object] = {}
+    if s1_backend is not None:
+        overrides["s1_backend"] = s1_backend
+    settings = JanusSettings(**overrides)  # type: ignore[arg-type]
     if s2_url:
         settings = settings.model_copy(update={"s2_base_url": s2_url})
 

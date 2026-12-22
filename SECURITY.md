@@ -9,14 +9,21 @@ in order:
    any generation is spent.
 2. **Deterministic parsing** — model output is data; the parser is fuzzed
    (hypothesis) and cannot crash on arbitrary bytes.
-3. **Path containment** — patch targets are resolved and refused if they
-   escape the repo root.
-4. **Verification** — tests must pass before a run is reported successful.
-5. **Restore-parity rollback** — edits are restored byte-for-byte; created
-   files are deleted.
+3. **Path containment & target authorization** — patch targets are resolved
+   and refused if they escape the repo root; existing files may only be
+   modified if they were collected as slices; sensitive locations (`.git/`,
+   `.venv/`, `.github/`, etc.) and verification inputs are refused, including
+   for newly created files.
+4. **Verification-input integrity** — tests, conftest, config, and
+   verify-command inputs (including `--option=path` operands) are snapshotted
+   before S2 runs and restored, with the run failing, if S2 changes them.
+5. **Verification** — tests must pass before a run is reported successful.
+6. **Restore-parity rollback** — edits are restored byte-for-byte (including
+   original file modes); created files are deleted. If restoration fails the
+   run is reported as `rollback_incomplete`, never as a clean rollback.
 
 Prompt-injected model output (e.g. a hostile docstring asking the model to
-write elsewhere) is contained by (1) and (3). Report anything that breaks
+write elsewhere) is contained by (1), (3), and (4). Report anything that breaks
 these guarantees as a vulnerability.
 
 ## Reporting
