@@ -268,6 +268,9 @@ class LayaDecisionEngine:
                 questions[f"file:{path}"] = file_relevance_question(
                     path, candidates[path]
                 )
+        # The deterministic second anchor besides paths: symbols declared in
+        # the repo map and named verbatim in the prompt. No model call.
+        symbol_pins = _mentioned_repo_symbols(user_prompt, repo_summary)
         # Keep optional file-relevance questions inside the prompt budget;
         # intent questions are never dropped.
         budget = int(getattr(self._settings, "s1_prompt_budget_tokens", 2050))
@@ -299,6 +302,21 @@ class LayaDecisionEngine:
             intent = IntentType(ranked_intents[0])
         except (IndexError, ValueError):
             intent, scores, ranked_intents = IntentType.UNCLEAR_ESCALATE, {}, []
+        # Dogfood 2026-12-26 (task_drift_bait): an imperative write verb over an
+        # anchored target IS a code change, even when the intent nouls tie. The
+        # bait ("fix square in mathy.py which returns the square root instead
+        # of the square") scored direct_action 0.5059 vs code_modification
+        # 0.4928 (margin 0.013) — and because mathy.py pins the file, the gate's
+        # anchor shortcut returns before the margin floor runs, so the tie
+        # became a silent no-op instead of the edit the prompt asked for.
+        # Anchors + verb, never nouls alone — and only to rescue a READ-ONLY
+        # misroute: an S1 that escalated (or answered nothing) is respected.
+        if (
+            intent in (IntentType.DIRECT_ACTION, IntentType.EXPLANATION)
+            and (pinned or symbol_pins)
+            and _is_write_verb(user_prompt)
+        ):
+            intent = IntentType.CODE_MODIFICATION
         confidence = min(max(scores.get(intent, 0.0), 0.0), 1.0)
         # Dogfood 2026-10-07: the calibration's sharpening COMPRESSES
         # upper-plateau margins (both top scores saturate toward 1), so the
@@ -330,7 +348,6 @@ class LayaDecisionEngine:
         # from the repo map) escalates deterministically.
         # Rerun evidence day-2: 'it's broken, make it work' assigned noul
         # 0.72 to mod.py and patched it — anchors only, never nouls alone.
-        symbol_pins = _mentioned_repo_symbols(user_prompt, repo_summary)
         if intent == IntentType.CODE_MODIFICATION and not (pinned or symbol_pins):
             intent = IntentType.UNCLEAR_ESCALATE
         if symbol_pins and intent == IntentType.CODE_MODIFICATION:
@@ -376,6 +393,25 @@ def _path_pinned(path: str, prompt_norm: str) -> bool:
     if _contains(path):
         return True
     return "/" in path and _contains(path.rsplit("/", 1)[-1])
+
+
+# Imperative write verbs a prompt can open with ("fix x in y.py", "add
+# type hints"). Conservative: the prompt's FIRST word only, so a question
+# that mentions a fix ("does the buggy calculate_tax ... explain") never
+# matches. Paired with a literal anchor in evaluate().
+_WRITE_VERBS = frozenset(
+    [
+        "add", "annotate", "change", "correct", "delete", "edit", "fix",
+        "implement", "migrate", "patch", "refactor", "remove", "rename",
+        "repair", "replace", "rewrite", "simplify", "update", "write",
+    ]
+)
+
+
+def _is_write_verb(prompt: str) -> bool:
+    """True when the prompt opens with an imperative write verb."""
+    head = prompt.split(None, 1)[:1]
+    return bool(head) and head[0].strip("\"'`.,:;!?").casefold() in _WRITE_VERBS
 
 
 def _mentioned_repo_symbols(prompt: str, repo_summary: str) -> list[str]:
