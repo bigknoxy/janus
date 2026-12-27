@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0](https://github.com/bigknoxy/janus/compare/v0.13.1...v0.14.0) (2026-12-27)
+
+
+### Features
+
+* **eval:** tier the dogfood matrix and add a memory handoff ([cffcc84](https://github.com/bigknoxy/janus/commit/cffcc8431a3f57b6c43fb1d37f934a518c471116))
+
+
+### Bug Fixes
+
+* **s1:** an anchored write verb is a code change even when intent nouls tie ([3891cc4](https://github.com/bigknoxy/janus/commit/3891cc491460c5ce96eb8c55fe714e087aa4c25c))
+
 ## [0.13.1](https://github.com/bigknoxy/janus/compare/v0.13.0...v0.13.1) (2026-12-22)
 
 
