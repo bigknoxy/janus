@@ -419,11 +419,18 @@ def summarize(rows: list[dict]) -> str:
 
 
 def is_complete_matrix(
-    modes: list[str], fixture_filter: list[str] | None, repeat: int
+    modes: list[str],
+    fixture_filter: list[str] | None,
+    repeat: int,
+    tier: str = "all",
 ) -> bool:
-    """True only for the complete 3-mode x all-fixtures x single-repeat run."""
+    """True only for the complete 3-mode x all-fixtures x single-repeat run.
+
+    The history tier is excluded: its rows would drag every public ledger
+    chart to a ceiling no patch can lift."""
     return (
-        not fixture_filter
+        tier != "history"
+        and not fixture_filter
         and repeat == 1
         and len(modes) == len(MODES)
         and set(modes) == set(MODES)
@@ -453,6 +460,14 @@ def main() -> int:
     ap.add_argument("--append-ledger", action="store_true",
                     help="append eval_ledger.json even for a partial run "
                          "(default: complete full-matrix runs only)")
+    ap.add_argument(
+        "--tier",
+        choices=("all", "fast", "history"),
+        default="all",
+        help="corpus scope: fast = everything except the history/ family, "
+             "history = only history/ (mined SWE-bench-class fixtures, never "
+             "scored into the ledger), all = the whole corpus",
+    )
     ap.add_argument("--python", default=sys.executable,
                     help="python for the per-fixture pytest runs — point it at "
                          "an era-matched venv when the corpus' source needs a "
@@ -461,6 +476,17 @@ def main() -> int:
 
     modes = args.modes or list(MODES)
     fixtures = sorted(args.corpus.rglob("*.json"))
+    if args.tier != "all":
+        # The history/ family is a mined long-tail suite: 8 of 10 fixtures
+        # have never passed in 112 runs, they take ~95% of the wall clock, and
+        # they are unwinnable for a 4B — so they run on their own weekly
+        # cadence (dogfood-history-*.md) instead of setting the nightly score.
+        want_history = args.tier == "history"
+        fixtures = [
+            f
+            for f in fixtures
+            if ("history" in f.relative_to(args.corpus).parts) == want_history
+        ]
     if args.fixture:
         fixtures = [f for f in fixtures if f.stem in args.fixture]
     if not fixtures:
@@ -506,7 +532,9 @@ def main() -> int:
                 print(f"[{r['outcome']:>9}] {mode}/{fixture['name']}#{rep} "
                       f"({r.get('seconds', '?')}s)", flush=True)
 
-    if args.append_ledger or is_complete_matrix(modes, args.fixture, args.repeat):
+    if args.append_ledger or is_complete_matrix(
+        modes, args.fixture, args.repeat, args.tier
+    ):
         append_ledger(rows, Path(__file__).parent.parent)
     md = summarize(rows)
     print("\n" + md)

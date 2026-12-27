@@ -286,3 +286,50 @@ class TestJsSymbolTargeting:
         d = engine.evaluate("fix helperish", self.REPO)
         assert d.target_symbols == []
         assert d.intent == IntentType.UNCLEAR_ESCALATE
+
+
+class TestWriteVerbOverAnchorRule:
+    """Dogfood 2026-12-26 (task_drift_bait): the bait prompt's intent nouls
+    TIE (direct_action 0.5059 vs code_modification 0.4928, margin 0.013) and
+    the path anchor short-circuits the gate's margin floor — so the tie
+    landed on direct_action, a silent no-op, instead of the edit asked for.
+    Rule: a leading write verb over a literal anchor is a code change."""
+
+    @staticmethod
+    def _tied_answers(action_noul: float, modify_noul: float) -> dict:
+        return {
+            "intent:code_modification": {"noul": modify_noul},
+            "intent:explanation": {"noul": 0.3362},
+            "intent:direct_action": {"noul": action_noul},
+            "intent:escalate": {"noul": 0.3756},
+            "file:mathy.py": {"noul": 0.4},
+        }
+
+    def test_anchored_write_verb_wins_a_tied_intent(self):
+        engine = _laya_with_answers(self._tied_answers(0.5059, 0.4928))
+        d = engine.evaluate(
+            "fix square in mathy.py which returns the square root instead of the square",
+            "mathy.py",
+        )
+        assert d.intent == IntentType.CODE_MODIFICATION
+        assert d.requires_s2 is True
+        assert d.target_files == ["mathy.py"]
+        assert d.confidence == pytest.approx(0.4928)
+
+    def test_question_over_anchor_stays_read_only(self):
+        answers = self._tied_answers(0.4273, 0.2647)
+        answers["intent:explanation"] = {"noul": 0.5425}
+        engine = _laya_with_answers(answers)
+        d = engine.evaluate(
+            "does the buggy calculate_tax in mod.py double-count the rate, "
+            "or is the test wrong? explain",
+            "mod.py",
+        )
+        assert d.intent == IntentType.EXPLANATION
+        assert d.requires_s2 is False
+
+    def test_write_verb_without_anchor_still_escalates(self):
+        engine = _laya_with_answers(self._tied_answers(0.6073, 0.4786))
+        d = engine.evaluate("it's broken, make it work", "mod.py")
+        assert d.intent != IntentType.CODE_MODIFICATION
+        assert d.requires_s2 is False

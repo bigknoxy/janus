@@ -302,3 +302,44 @@ def test_main_aborts_before_rows_when_s1_unavailable(tmp_path, monkeypatch, caps
     assert run_calls == []
     assert ledger_calls == []
     assert "s1" in captured.err.lower()
+
+
+# --- Eval tiers: the history/ family runs on its own cadence ----------------
+
+
+def _make_tiered_corpus(tmp_path: Path) -> Path:
+    corpus = _make_corpus(tmp_path, [{"name": "fx_fast"}])
+    histories = corpus / "history"
+    histories.mkdir()
+    (histories / "fx_history.json").write_text(json.dumps({"name": "fx_history"}))
+    return corpus
+
+
+def test_main_tier_fast_skips_history_fixtures_and_keeps_ledger(tmp_path, monkeypatch):
+    corpus = _make_tiered_corpus(tmp_path)
+    run_calls, ledger_calls = _patch_main_deps(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["eval.py", "--corpus", str(corpus), "--tier", "fast"]
+    )
+    assert eval_mod.main() == 0
+    assert {name for name, _ in run_calls} == {"fx_fast"}
+    assert len(ledger_calls) == 1
+
+
+def test_main_tier_history_runs_only_history_and_never_ledgers(tmp_path, monkeypatch):
+    corpus = _make_tiered_corpus(tmp_path)
+    run_calls, ledger_calls = _patch_main_deps(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["eval.py", "--corpus", str(corpus), "--tier", "history"]
+    )
+    assert eval_mod.main() == 0
+    assert {name for name, _ in run_calls} == {"fx_history"}
+    # A full 3-mode history matrix is still not a complete scored matrix: the
+    # public ledger charts would drop to a ceiling no patch can lift.
+    assert ledger_calls == []
+
+
+def test_is_complete_matrix_rejects_history_tier():
+    assert eval_mod.is_complete_matrix(list(eval_mod.MODES), None, 1) is True
+    assert eval_mod.is_complete_matrix(list(eval_mod.MODES), None, 1, "fast") is True
+    assert eval_mod.is_complete_matrix(list(eval_mod.MODES), None, 1, "history") is False

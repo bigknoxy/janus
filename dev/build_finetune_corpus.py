@@ -32,7 +32,16 @@ def main() -> None:
         for log in sorted((HERE / "logs").glob("day*.json")) + sorted(
             (HERE / "logs").glob("dogfood-*.json")
         ):
+            if log.name.startswith("dogfood-history-"):
+                continue
             for row in json.loads(log.read_text()):
+                # Quarantine (2026-12-26): the history_* fixtures are mined
+                # SWE-bench-class tasks — 8 of 10 have never passed in 112
+                # runs, their prompts are raw commit messages, and they
+                # flooded the decision corpus with negative-only SAFE-FAIL
+                # rows (30 of every 99). Their tier has its own weekly cron.
+                if row["fixture"].startswith("history_"):
+                    continue
                 fx = gold.get(row["fixture"], {})
                 label = fx.get("expect", "MODIFY")
                 entry = {
