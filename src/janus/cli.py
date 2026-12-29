@@ -12,6 +12,7 @@ Exit codes for `janus run`:
   5 — internal error (uncaught crash, traceback printed)
 """
 
+import json
 import sys
 from pathlib import Path
 from typing import Annotated
@@ -168,6 +169,7 @@ def doctor(
         typer.Option(help="laya | mock (default: JANUS_S1_BACKEND / laya)"),
     ] = None,
     s2_url: Annotated[str | None, typer.Option()] = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Check the moving parts: Laya install, S2 endpoint, repo map."""
     overrides: dict[str, object] = {}
@@ -177,10 +179,7 @@ def doctor(
     if s2_url:
         settings = settings.model_copy(update={"s2_base_url": s2_url})
 
-    table = Table(title="🩺 janus doctor")
-    table.add_column("check")
-    table.add_column("status")
-    table.add_column("detail")
+    checks: list[tuple[str, bool, str]] = []
 
     # System 1
     if settings.s1_serve_url:
@@ -189,19 +188,23 @@ def doctor(
             url = settings.s1_serve_url.rstrip('/')
             resp = httpx.get(url, timeout=5.0)
             if resp.status_code == 200:
-                table.add_row("system1 (HTTP)", "✅", f"reachable: {url}")
+                checks.append(("system1 (HTTP)", True, f"reachable: {url}"))
             else:
-                table.add_row("system1 (HTTP)", "❌", f"HTTP error {resp.status_code}")
+                checks.append(
+                    ("system1 (HTTP)", False, f"HTTP error {resp.status_code}")
+                )
         except Exception as e:
-            table.add_row("system1 (HTTP)", "❌", str(e)[:80])
+            checks.append(("system1 (HTTP)", False, str(e)[:80]))
     elif settings.s1_backend == "laya":
         try:
             import laya  # noqa: F401
-            table.add_row("system1 (laya)", "✅", f"installed ({laya.__name__})")
+            checks.append(("system1 (laya)", True, f"installed ({laya.__name__})"))
         except ImportError:
-            table.add_row("system1 (laya)", "❌", "pip install janus-code[laya]")
+            checks.append(
+                ("system1 (laya)", False, "pip install janus-code[laya]")
+            )
     else:
-        table.add_row("system1 (mock)", "✅", "offline deterministic engine")
+        checks.append(("system1 (mock)", True, "offline deterministic engine"))
 
     # System 2 endpoint
     import httpx
@@ -210,14 +213,39 @@ def doctor(
     try:
         resp = httpx.get(url, timeout=5.0)
         names = [m.get("id", "?") for m in resp.json().get("data", [])][:5]
-        table.add_row("system2 endpoint", "✅", f"{url} → {', '.join(names) or 'no models listed'}")
+        checks.append(
+            (
+                "system2 endpoint",
+                True,
+                f"{url} → {', '.join(names) or 'no models listed'}",
+            )
+        )
     except Exception as e:
-        table.add_row("system2 endpoint", "❌", str(e)[:80])
+        checks.append(("system2 endpoint", False, str(e)[:80]))
 
     # Repo map
     summary = repo_map(str(Path(root).resolve()))
     n = len(summary.splitlines())
-    table.add_row("repo map", "✅" if n else "⚠️", f"{n} file line(s), {len(summary)} chars")
+    checks.append(("repo map", bool(n), f"{n} file line(s), {len(summary)} chars"))
+
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "system1": {"ok": checks[0][1], "detail": checks[0][2]},
+                    "system2": {"ok": checks[1][1], "detail": checks[1][2]},
+                    "repo_map": {"ok": checks[2][1], "detail": checks[2][2]},
+                }
+            )
+        )
+        return
+
+    table = Table(title="🩺 janus doctor")
+    table.add_column("check")
+    table.add_column("status")
+    table.add_column("detail")
+    for name, ok, detail in checks:
+        table.add_row(name, "✅" if ok else "❌", detail)
 
     console.print(table)
 
