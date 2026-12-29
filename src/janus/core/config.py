@@ -91,6 +91,17 @@ class JanusSettings(BaseSettings):
         le=8,
         description="Max parallel S2 candidate generations (1=serial default)",
     )
+    s2_http_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Bounded retries for transient S2 transport failures",
+    )
+    s2_http_backoff_s: float = Field(
+        default=0.5,
+        ge=0.0,
+        description="Initial exponential backoff (seconds) between S2 transport retries",
+    )
 
     @field_validator("s2_candidate_concurrency", mode="before")
     @classmethod

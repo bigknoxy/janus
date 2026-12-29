@@ -7,6 +7,7 @@ decides whether failure is retryable, not the client.
 """
 
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -89,13 +90,30 @@ class LocalGenerativeEngine:
                 {"role": "user", "content": prompt},
             ],
         }
-        data = self._transport(
-            f"{s.s2_base_url.rstrip('/')}/chat/completions", payload, s.s2_timeout_s
-        )
+        url = f"{s.s2_base_url.rstrip('/')}/chat/completions"
+        data = self._call_transport_with_retries(url, payload)
         content = _extract_content(data)
         if s.s2_log_raw:
             _append_raw_log(s.s2_log_raw, prompt, content)
         return content
+
+
+    def _call_transport_with_retries(
+        self, url: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Invoke the transport with a bounded retry budget for transient failures."""
+        s = self._settings
+        attempts = 1 + s.s2_http_max_retries
+        last_err: GenerationError | None = None
+        for attempt in range(attempts):
+            if attempt > 0:
+                time.sleep(s.s2_http_backoff_s * (2 ** (attempt - 1)))
+            try:
+                return self._transport(url, payload, s.s2_timeout_s)
+            except GenerationError as e:
+                last_err = e
+        assert last_err is not None  # loop always runs at least once
+        raise last_err
 
 
 def _append_raw_log(path: str, prompt: str, content: str) -> None:
