@@ -25,6 +25,8 @@ working directory). Sensible defaults target a local Ollama-style endpoint.
 | `JANUS_S2_LOADAVG_LIMIT` | `0` | if >0, wait for `/proc/loadavg` below this limit before each S2 call (0 = off) |
 | `JANUS_S2_LOADAVG_TIMEOUT` | `600` | max seconds the load governor queues before failing loudly |
 | `JANUS_S2_CANDIDATE_CONCURRENCY` | `1` | max parallel S2 candidate generations (1 = serial default; `true` enables all slots) |
+| `JANUS_S2_HTTP_MAX_RETRIES` | `2` | bounded retries for transient S2 transport failures (0–5) |
+| `JANUS_S2_HTTP_BACKOFF_S` | `0.5` | initial exponential backoff seconds between S2 transport retries |
 | `JANUS_VERIFY_COMMAND` | `pytest -q` | base verification command; with default targeted verification, derived pytest files from changed files are appended when no explicit test path is present |
 | `JANUS_VERIFY_TARGETED` | `true` | run pytest test files derived from patched files (`false` = run the full `JANUS_VERIFY_COMMAND` suite) |
 | `JANUS_VERIFY_TIMEOUT_S` | `120` | verification timeout |
