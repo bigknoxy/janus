@@ -209,8 +209,13 @@ def doctor(
     url = f"{settings.s2_base_url.rstrip('/')}/models"
     try:
         resp = httpx.get(url, timeout=5.0)
-        names = [m.get("id", "?") for m in resp.json().get("data", [])][:5]
-        table.add_row("system2 endpoint", "✅", f"{url} → {', '.join(names) or 'no models listed'}")
+        if resp.status_code == 200:
+            names = [m.get("id", "?") for m in resp.json().get("data", [])][:5]
+            table.add_row(
+                "system2 endpoint", "✅", f"{url} → {', '.join(names) or 'no models listed'}"
+            )
+        else:
+            table.add_row("system2 endpoint", "❌", f"HTTP {resp.status_code}")
     except Exception as e:
         table.add_row("system2 endpoint", "❌", str(e)[:80])
 
