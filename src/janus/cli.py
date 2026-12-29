@@ -29,7 +29,36 @@ from janus.system1.base import DecisionEngineProtocol
 from janus.system1.mock_engine import MockDecisionEngine
 from janus.system2.client import LocalGenerativeEngine
 
+
+def _show_version(ctx: typer.Context, version: bool) -> None:
+    if not version:
+        return
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        pkg_version = _pkg_version("janus-code")
+    except Exception:
+        pkg_version = "unknown"
+    console.print(f"janus {pkg_version}")
+    raise typer.Exit(0)
+
+
 app = typer.Typer(add_completion=False, no_args_is_help=False)
+
+
+@app.callback()
+def _root(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            callback=_show_version,
+            is_eager=True,
+            help="Show the janus version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Janus CLI."""
 console = Console()
 
 EXIT_SUCCESS = 0
